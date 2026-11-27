@@ -1,0 +1,51 @@
+[gd_scene load_steps=6 format=3]
+
+[ext_resource type="PackedScene" path="res://scenes/WWIIInfantryUnit_v6.tscn" id="1_character"]
+[ext_resource type="Script" path="res://scripts/WWIIInfantryDemo_v6.gd" id="2_demo"]
+
+[sub_resource type="PlaneMesh" id="ground_mesh"]
+size = Vector2(14, 14)
+
+[sub_resource type="BoxShape3D" id="ground_shape"]
+size = Vector3(14, 0.1, 14)
+
+[sub_resource type="StandardMaterial3D" id="ground_material"]
+albedo_color = Color(0.45, 0.49, 0.45, 1)
+roughness = 1.0
+
+[node name="WWIIInfantryDemo_v6" type="Node3D"]
+script = ExtResource("2_demo")
+
+[node name="WWIIInfantryUnit" parent="." instance=ExtResource("1_character")]
+
+[node name="Camera3D" type="Camera3D" parent="."]
+position = Vector3(2.3, 2.1, -4.3)
+current = true
+fov = 43.0
+
+[node name="Sun" type="DirectionalLight3D" parent="."]
+rotation_degrees = Vector3(-38, -28, 0)
+light_energy = 1.7
+shadow_enabled = true
+
+[node name="Floor" type="StaticBody3D" parent="."]
+position = Vector3(0, -0.05, 0)
+
+[node name="FloorMesh" type="MeshInstance3D" parent="Floor"]
+position = Vector3(0, 0.05, 0)
+mesh = SubResource("ground_mesh")
+surface_material_override/0 = SubResource("ground_material")
+
+[node name="FloorCollision" type="CollisionShape3D" parent="Floor"]
+shape = SubResource("ground_shape")
+
+[node name="CanvasLayer" type="CanvasLayer" parent="."]
+
+[node name="Controls" type="Label" parent="CanvasLayer"]
+offset_left = 20.0
+offset_top = 20.0
+offset_right = 1380.0
+offset_bottom = 85.0
+theme_override_colors/font_color = Color(0.95, 0.95, 0.91, 1)
+theme_override_font_sizes/font_size = 18
+text = "F fire  H hit  A aim  R run  C combat run  K kneel  L prone  U stand  X stop  J death"

@@ -1,0 +1,63 @@
+{
+  "_doc": "Sidecar for german_soldier_v2 (same rig/clips as v1 + refined uniform/equipment meshes).",
+  "forward": "-z",
+  "move_speed": 2.2,
+  "default_parts": [
+    "gear"
+  ],
+  "parts": {
+    "Kar98k_Slung_Mesh": "rifle",
+    "Gear_SkinnedMesh": "gear"
+  },
+  "materials": {
+    "feldgrau": {
+      "class": "cloth"
+    },
+    "trousers": {
+      "class": "cloth"
+    },
+    "canvas": {
+      "class": "cloth"
+    },
+    "skin": {
+      "class": "skin"
+    },
+    "eyes": {
+      "class": "hard"
+    },
+    "helmet": {
+      "class": "hard",
+      "team": 0.55
+    },
+    "Gear_SkinnedMesh/helmet": {
+      "class": "hard",
+      "team": 0.0
+    },
+    "steel": {
+      "class": "hard"
+    },
+    "silver": {
+      "class": "hard"
+    },
+    "dark": {
+      "class": "hard"
+    },
+    "walnut": {
+      "class": "hard"
+    },
+    "leather": {
+      "class": "hard"
+    },
+    "boot": {
+      "class": "hard"
+    }
+  },
+  "lod_distances": [
+    18,
+    40,
+    80
+  ],
+  "far_lod_triangles": 600,
+  "normal_strength": 0.6,
+  "texture_size": 512
+}

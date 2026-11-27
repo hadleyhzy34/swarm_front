@@ -1,0 +1,30 @@
+[remap]
+
+importer="2d_array_texture"
+type="CompressedTexture2DArray"
+uid="uid://h8i8if63vljj"
+path.bptc="res://.godot/imported/terrain_normal_rough_ao.png-795aaa406c662507781905c8481da02b.bptc.ctexarray"
+path.astc="res://.godot/imported/terrain_normal_rough_ao.png-795aaa406c662507781905c8481da02b.astc.ctexarray"
+metadata={
+"imported_formats": ["s3tc_bptc", "etc2_astc"],
+"vram_texture": true
+}
+
+[deps]
+
+source_file="res://assets/terrain/terrain_normal_rough_ao.png"
+dest_files=["res://.godot/imported/terrain_normal_rough_ao.png-795aaa406c662507781905c8481da02b.bptc.ctexarray", "res://.godot/imported/terrain_normal_rough_ao.png-795aaa406c662507781905c8481da02b.astc.ctexarray"]
+
+[params]
+
+compress/mode=2
+compress/high_quality=true
+compress/lossy_quality=0.7
+compress/uastc_level=0
+compress/rdo_quality_loss=0.0
+compress/hdr_compression=1
+compress/channel_pack=1
+mipmaps/generate=true
+mipmaps/limit=-1
+slices/horizontal=1
+slices/vertical=9

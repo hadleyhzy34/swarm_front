@@ -1,0 +1,32 @@
+{
+  "name": "Medium Tank",
+  "category": "vehicle",
+  "hits_to_destroy": 1,
+  "armor": {
+    "front": 80,
+    "rear": 40
+  },
+  "speed": 8.0,
+  "turn_rate": 1.3,
+  "sight": 46,
+  "radius": 2.2,
+  "height": 2.6,
+  "mass": 30,
+  "fire_on_move": true,
+  "cost": {
+    "manpower": 160,
+    "fuel": 80,
+    "build_time": 14
+  },
+  "weapon": {
+    "class": "tank_gun",
+    "range": 48,
+    "reload": 4.0,
+    "dispersion": 0.012,
+    "penetration": 90,
+    "blast_radius": 2.0
+  },
+  "visual": {
+    "placeholder": "medium_tank"
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "description": "Farmhouses: long, low, stone or rendered, big chimneys.",
+  "kind": "house",
+  "walls": {
+    "plaster": 0.45,
+    "brick": 0.15,
+    "stone": 0.4
+  },
+  "plaster_colors": ["#f1ede4", "#ede0c0", "#e3cfa6", "#d8c49e", "#d2cfc8", "#e6d3c8", "#e8e2d2", "#cdbfa8"],
+  "brick_colors": ["#ffffff", "#e9d6cc", "#d9c3b8"],
+  "stone_colors": ["#ffffff", "#efe6d6", "#d8d4cc"],
+  "color_jitter": 0.05,
+  "roof": {
+    "clay": 0.68,
+    "slate": 0.32
+  },
+  "roof_shapes": {
+    "gable": 0.85,
+    "hip": 0.15
+  },
+  "pitch": [0.38, 0.56],
+  "chimneys": [1, 2],
+  "shutters": 0.5,
+  "shutter_colors": ["#3f5a42", "#5c412c", "#5f7178", "#6d2e28", "#8a8f6a", "#2f3f52"],
+  "frame_colors": ["#ece9e1", "#ece9e1", "#5a3f2a", "#3a4a3a"],
+  "door_colors": ["#4a3020", "#3d5a40", "#6b2a24", "#3a4656", "#5c4632"],
+  "window_spacing": [2.1, 2.7],
+  "storey_height": [2.4, 2.8],
+  "window_size": [[0.75, 1.0], [1.0, 1.35]],
+  "plaster_loss": [0.2, 0.7],
+  "grime": [0.4, 0.9],
+  "moss": [0.2, 0.9],
+  "clay_colors": ["#e6cfc7", "#dcc0b4", "#ecd8cc", "#d4b8b0", "#e2c4b0"],
+  "slate_colors": ["#ffffff", "#eef0f4", "#e2e4e8"]
+}

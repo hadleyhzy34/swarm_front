@@ -1,0 +1,47 @@
+{
+  "notes": "Approximate fingertip center distance to grip markers from authoring pose, not polygon collision; rigid fingers; ready poses only",
+  "checks": [
+    {
+      "clip": "aim_idle_loop",
+      "normalized_time": 0.2,
+      "R_approx_fingertip_to_contact_m": 0.0085,
+      "L_approx_fingertip_to_contact_m": 0.0091
+    },
+    {
+      "clip": "fire_ready",
+      "normalized_time": 0.38,
+      "R_approx_fingertip_to_contact_m": 0.0085,
+      "L_approx_fingertip_to_contact_m": 0.0091
+    },
+    {
+      "clip": "hunkered_idle_loop",
+      "normalized_time": 0.25,
+      "R_approx_fingertip_to_contact_m": 0.0085,
+      "L_approx_fingertip_to_contact_m": 0.0091
+    },
+    {
+      "clip": "fire_hunkered",
+      "normalized_time": 0.37,
+      "R_approx_fingertip_to_contact_m": 0.0085,
+      "L_approx_fingertip_to_contact_m": 0.0091
+    },
+    {
+      "clip": "prone_idle_loop",
+      "normalized_time": 0.25,
+      "R_approx_fingertip_to_contact_m": 0.0085,
+      "L_approx_fingertip_to_contact_m": 0.0091
+    },
+    {
+      "clip": "fire_prone",
+      "normalized_time": 0.36,
+      "R_approx_fingertip_to_contact_m": 0.0085,
+      "L_approx_fingertip_to_contact_m": 0.0091
+    },
+    {
+      "clip": "run_rifle_ready_loop",
+      "normalized_time": 0.25,
+      "R_approx_fingertip_to_contact_m": 0.0085,
+      "L_approx_fingertip_to_contact_m": 0.0091
+    }
+  ]
+}

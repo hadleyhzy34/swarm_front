@@ -1,0 +1,109 @@
+{
+  "name": "Lakeside",
+  "description": "Hand-made symmetric example: two lakes, a river through the centre, a church village, farms and named woods. Team 1 gets everything mirrored.",
+  "size": [320, 320],
+  "symmetric": true,
+  "terrain": {
+    "fields": 0.22,
+    "forests": 0.08,
+    "hills": 3.5,
+    "forest_style": "broadleaf"
+  },
+  "rivers": [
+    {
+      "points": [
+        [-8, 120],
+        [60, 140],
+        [110, 170],
+        [160, 160]
+      ],
+      "width": 10
+    }
+  ],
+  "roads": [
+    {
+      "points": [
+        [160, 282],
+        [150, 230],
+        [160, 160]
+      ]
+    },
+    {
+      "points": [
+        [160, 282],
+        [90, 250],
+        [60, 200],
+        [70, 120],
+        [150, 40]
+      ],
+      "bridge": "timber"
+    },
+    {
+      "points": [
+        [-4, 250],
+        [90, 250]
+      ]
+    }
+  ],
+  "areas": [
+    {
+      "kind": "lake",
+      "center": [250, 240],
+      "radius": 16
+    },
+    {
+      "kind": "forest",
+      "center": [30, 290],
+      "radius": 28,
+      "style": "conifer"
+    },
+    {
+      "kind": "forest",
+      "polygon": [
+        [200, 300],
+        [290, 300],
+        [280, 270],
+        [210, 275]
+      ],
+      "style": "mixed"
+    },
+    {
+      "kind": "field",
+      "center": [110, 290],
+      "radius": 22
+    }
+  ],
+  "villages": [
+    {
+      "center": [160, 160],
+      "radius": 44,
+      "houses": 22,
+      "church": true
+    },
+    {
+      "center": [60, 200],
+      "radius": 28,
+      "houses": 7,
+      "style": "hamlet"
+    },
+    {
+      "center": [230, 195],
+      "radius": 18,
+      "houses": 3,
+      "farm": true
+    }
+  ],
+  "buildings": [
+    {
+      "at": [112, 292],
+      "size": [10, 8],
+      "height": 6,
+      "style": "barn"
+    }
+  ],
+  "hq": [160, 292],
+  "capture_points": [
+    [60, 200],
+    [160, 160]
+  ]
+}

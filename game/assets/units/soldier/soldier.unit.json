@@ -1,0 +1,12 @@
+{
+  "_doc": "Sidecar for tools/bake_unit.gd (written by make_demo_soldier.py).",
+  "forward": "+x",
+  "move_speed": 2.2,
+  "default_parts": [
+    "helmet",
+    "backpack",
+    "bedroll",
+    "gear",
+    "rifle"
+  ]
+}

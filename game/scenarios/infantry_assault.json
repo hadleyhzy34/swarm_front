@@ -1,0 +1,31 @@
+{
+  "name": "Infantry Assault",
+  "description": "Large infantry battle: 40 Allied riflemen hold the west village; 80 German riflemen start on the east flank and attack (AI).",
+  "seed": 7,
+  "teams": [
+    {
+      "name": "Allies",
+      "controller": "player",
+      "faction": "allies",
+      "manpower": 600,
+      "fuel": 200,
+      "units": [
+        {"type": "rifleman", "count": 40, "at": "capture:0", "offset": [ 6, 0 ], "per_row": 10, "spacing": 2.5},
+        {"type": "machine_gunner", "count": 4, "at": "capture:0", "offset": [ 12, 0 ], "per_row": 4, "spacing": 6},
+        {"type": "medium_tank", "count": 1, "at": "hq", "offset": [ 16, 0 ]}
+      ]
+    },
+    {
+      "name": "Wehrmacht",
+      "controller": "ai",
+      "faction": "wehrmacht",
+      "manpower": 600,
+      "fuel": 200,
+      "units": [
+        {"type": "german_rifleman_v1", "count": 80, "at": "capture:2", "offset": [ -8, 0 ], "per_row": 16, "spacing": 2.5},
+        {"type": "anti_tank", "count": 4, "at": "capture:2", "offset": [ -16, 0 ], "per_row": 4, "spacing": 5},
+        {"type": "german_rifleman_v1", "count": 12, "at": [ 150, 70 ], "per_row": 6, "facing": 90}
+      ]
+    }
+  ]
+}

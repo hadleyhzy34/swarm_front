@@ -1,0 +1,27 @@
+{
+  "name": "Allies",
+  "hq": "hq",
+  "roster": [
+    "rifleman",
+    "machine_gunner",
+    "anti_tank",
+    "medium_tank",
+    "heavy_tank",
+    "field_howitzer"
+  ],
+  "ai_build_order": [
+    "rifleman",
+    "rifleman",
+    "machine_gunner",
+    "anti_tank",
+    "medium_tank",
+    "rifleman",
+    "anti_tank",
+    "rifleman",
+    "machine_gunner",
+    "heavy_tank",
+    "rifleman",
+    "field_howitzer",
+    "medium_tank"
+  ]
+}

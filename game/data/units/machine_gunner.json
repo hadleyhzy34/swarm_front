@@ -1,0 +1,29 @@
+{
+  "name": "Machine Gunner",
+  "category": "infantry",
+  "speed": 3.0,
+  "sight": 42,
+  "radius": 0.5,
+  "height": 1.7,
+  "cost": {
+    "manpower": 70,
+    "fuel": 0,
+    "build_time": 6
+  },
+  "weapon": {
+    "class": "machine_gun",
+    "range": 40,
+    "reload": 0.22,
+    "dispersion": 0.06,
+    "penetration": 4
+  },
+  "visual": {
+    "model": "soldier",
+    "parts": [
+      "helmet",
+      "backpack",
+      "gear",
+      "mg"
+    ]
+  }
+}

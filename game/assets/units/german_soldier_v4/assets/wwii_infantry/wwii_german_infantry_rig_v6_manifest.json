@@ -1,0 +1,36 @@
+{
+  "bones": 19,
+  "skins": 1,
+  "size_bytes": 11042368,
+  "max_arm_target_overreach_m": 0.21137,
+  "animations": [
+    "idle_loop",
+    "move_loop",
+    "run_loop",
+    "fire",
+    "fire_ready",
+    "aim_idle_loop",
+    "stow_weapon",
+    "lie_down",
+    "prone_idle_loop",
+    "fire_prone",
+    "rise_from_prone",
+    "hunker_down",
+    "hunkered_idle_loop",
+    "fire_hunkered",
+    "rise_from_hunkered",
+    "death",
+    "death_armed",
+    "hit_react",
+    "hit_react_armed",
+    "hit_react_hunkered",
+    "hit_react_prone",
+    "run_rifle_ready_loop",
+    "raise_weapon"
+  ],
+  "markers": [
+    "RightGripContact",
+    "LeftSupportContact",
+    "RifleMuzzle"
+  ]
+}

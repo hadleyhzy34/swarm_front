@@ -1,0 +1,31 @@
+{
+  "name": "Heavy Tank",
+  "category": "vehicle",
+  "armor": {
+    "front": 125,
+    "rear": 60
+  },
+  "speed": 5.0,
+  "turn_rate": 0.8,
+  "sight": 46,
+  "radius": 2.7,
+  "height": 2.9,
+  "mass": 50,
+  "fire_on_move": true,
+  "cost": {
+    "manpower": 260,
+    "fuel": 150,
+    "build_time": 22
+  },
+  "weapon": {
+    "class": "tank_gun",
+    "range": 58,
+    "reload": 6.0,
+    "dispersion": 0.01,
+    "penetration": 150,
+    "blast_radius": 2.5
+  },
+  "visual": {
+    "placeholder": "heavy_tank"
+  }
+}

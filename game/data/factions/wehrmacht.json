@@ -1,0 +1,27 @@
+{
+  "name": "Wehrmacht",
+  "hq": "hq",
+  "roster": [
+    "german_rifleman_v1",
+    "machine_gunner",
+    "anti_tank",
+    "medium_tank",
+    "heavy_tank",
+    "field_howitzer"
+  ],
+  "ai_build_order": [
+    "german_rifleman_v1",
+    "german_rifleman_v1",
+    "machine_gunner",
+    "anti_tank",
+    "medium_tank",
+    "german_rifleman_v1",
+    "anti_tank",
+    "german_rifleman_v1",
+    "machine_gunner",
+    "heavy_tank",
+    "german_rifleman_v1",
+    "field_howitzer",
+    "medium_tank"
+  ]
+}

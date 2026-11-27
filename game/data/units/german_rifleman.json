@@ -1,0 +1,28 @@
+{
+  "name": "German Rifleman (Kar98k)",
+  "category": "infantry",
+  "speed": 3.5,
+  "sight": 42,
+  "radius": 0.5,
+  "height": 1.7,
+  "fire_on_move": true,
+  "cost": {
+    "manpower": 55,
+    "fuel": 0,
+    "build_time": 4
+  },
+  "weapon": {
+    "class": "small_arms",
+    "range": 34,
+    "reload": 1.7,
+    "dispersion": 0.032,
+    "penetration": 2
+  },
+  "visual": {
+    "model": "german_soldier",
+    "parts": [
+      "gear",
+      "rifle"
+    ]
+  }
+}

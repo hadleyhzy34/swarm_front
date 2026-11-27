@@ -1,0 +1,31 @@
+{
+  "name": "Rifleman",
+  "category": "infantry",
+  "speed": 3.6,
+  "sight": 42,
+  "radius": 0.5,
+  "height": 1.7,
+  "fire_on_move": true,
+  "cost": {
+    "manpower": 50,
+    "fuel": 0,
+    "build_time": 4
+  },
+  "weapon": {
+    "class": "small_arms",
+    "range": 32,
+    "reload": 1.6,
+    "dispersion": 0.035,
+    "penetration": 2
+  },
+  "visual": {
+    "model": "soldier",
+    "parts": [
+      "helmet",
+      "backpack",
+      "bedroll",
+      "gear",
+      "rifle"
+    ]
+  }
+}

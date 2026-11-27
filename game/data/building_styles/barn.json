@@ -1,0 +1,34 @@
+{
+  "description": "Barns and sheds: dark timber boarding over a stone base, big doors, few small openings, no chimney.",
+  "kind": "barn",
+  "walls": {
+    "wood": 0.7,
+    "stone": 0.2,
+    "brick": 0.1
+  },
+  "wood_colors": ["#f0e2d2", "#dcc4ac", "#e0a890", "#d8d8cc"],
+  "stone_colors": ["#ffffff", "#e2dccf"],
+  "brick_colors": ["#e0cfc4"],
+  "color_jitter": 0.06,
+  "roof": {
+    "clay": 0.45,
+    "slate": 0.55
+  },
+  "roof_shapes": {
+    "gable": 1.0
+  },
+  "pitch": [0.42, 0.6],
+  "chimneys": [0, 0],
+  "shutters": 0.0,
+  "shutter_colors": ["#5c412c"],
+  "frame_colors": ["#4a3a2a"],
+  "door_colors": ["#5a4030", "#6b2a24", "#4a4a3a"],
+  "window_spacing": [4.5, 6.0],
+  "storey_height": [3.0, 3.6],
+  "window_size": [[0.5, 0.7], [0.5, 0.7]],
+  "plaster_loss": [0.0, 0.0],
+  "grime": [0.5, 1.0],
+  "moss": [0.3, 1.0],
+  "clay_colors": ["#d8c0b4", "#ccb4a8"],
+  "slate_colors": ["#ffffff", "#eef0f4", "#e2e4e8"]
+}

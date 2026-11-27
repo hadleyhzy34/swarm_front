@@ -1,0 +1,102 @@
+{
+  "name": "River Crossing",
+  "description": "Default skirmish map: a meandering river with three bridges, a village with a church at the centre bridge, hamlets at the flank capture points.",
+  "size": [320, 320],
+  "terrain": {
+    "fields": 0.16,
+    "forests": 0.16,
+    "hills": 5,
+    "forest_style": "mixed"
+  },
+  "rivers": [
+    {
+      "points": [
+        [-8, 154.9],
+        [8, 162.4],
+        [24, 169.0],
+        [40, 172.0],
+        [56, 170.2],
+        [72, 164.4],
+        [88, 156.9],
+        [104, 150.6],
+        [120, 148.0],
+        [136, 150.2],
+        [152, 156.2],
+        [168, 163.8],
+        [184, 169.8],
+        [200, 172.0],
+        [216, 169.4],
+        [232, 163.1],
+        [248, 155.6],
+        [264, 149.8],
+        [280, 148.0],
+        [296, 151.0],
+        [312, 157.6],
+        [328, 165.1]
+      ],
+      "width": 12
+    }
+  ],
+  "roads": [
+    {
+      "points": [
+        [161, -2],
+        [161, 322]
+      ]
+    },
+    {
+      "points": [
+        [33, 257],
+        [289, 257]
+      ]
+    },
+    {
+      "points": [
+        [33, 65],
+        [289, 65]
+      ]
+    },
+    {
+      "points": [
+        [57, 65],
+        [57, 257]
+      ]
+    },
+    {
+      "points": [
+        [265, 65],
+        [265, 257]
+      ]
+    }
+  ],
+  "villages": [
+    {
+      "center": [160, 160],
+      "radius": 48,
+      "houses": 26,
+      "style": "village",
+      "church": true
+    },
+    {
+      "center": [56, 208],
+      "radius": 32,
+      "houses": 6,
+      "style": "hamlet"
+    },
+    {
+      "center": [264, 112],
+      "radius": 32,
+      "houses": 6,
+      "style": "hamlet"
+    }
+  ],
+  "hq": [
+    [176, 292],
+    [144, 28]
+  ],
+  "capture_points": [
+    [56, 208],
+    [160, 160],
+    [264, 112]
+  ]
+}

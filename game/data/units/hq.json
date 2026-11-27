@@ -1,0 +1,32 @@
+{
+  "name": "Headquarters",
+  "category": "structure",
+  "hits_to_destroy": 12,
+  "armor": {
+    "front": 60,
+    "rear": 60
+  },
+  "speed": 0,
+  "turn_rate": 0,
+  "sight": 55,
+  "radius": 4.5,
+  "height": 6.5,
+  "mass": 1000000,
+  "fire_on_move": true,
+  "buildable": false,
+  "cost": {
+    "manpower": 0,
+    "fuel": 0,
+    "build_time": 0
+  },
+  "weapon": {
+    "class": "machine_gun",
+    "range": 36,
+    "reload": 0.35,
+    "dispersion": 0.06,
+    "penetration": 4
+  },
+  "visual": {
+    "placeholder": "hq"
+  }
+}

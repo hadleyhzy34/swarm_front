@@ -1,0 +1,70 @@
+{
+  "name": "German Rifleman (v1, stances)",
+  "category": "infantry",
+  "speed": 3.5,
+  "sight": 42,
+  "radius": 0.5,
+  "height": 1.7,
+  "fire_on_move": false,
+  "ready_time": 0.45,
+  "stances": {
+    "crouch": {
+      "height": 0.62,
+      "dispersion": 0.8,
+      "blast": 0.7,
+      "sight": 1.0,
+      "enter_time": 0.95,
+      "exit_time": 0.9
+    },
+    "prone": {
+      "height": 0.3,
+      "dispersion": 0.6,
+      "blast": 0.4,
+      "sight": 0.85,
+      "enter_time": 2.05,
+      "exit_time": 1.85
+    }
+  },
+  "cost": {
+    "manpower": 60,
+    "fuel": 0,
+    "build_time": 5
+  },
+  "weapon": {
+    "class": "small_arms",
+    "range": 34,
+    "reload": 1.8,
+    "dispersion": 0.032,
+    "penetration": 2
+  },
+  "visual": {
+    "model": "german_soldier_v1",
+    "parts": [
+      "gear",
+      "rifle"
+    ],
+    "anims": {
+      "idle": "idle",
+      "walk": "move",
+      "run": "run",
+      "ready": "fire_ready",
+      "aim": "aim_idle",
+      "fire": "fire",
+      "stow": "stow_weapon",
+      "crouch_enter": "hunker_down",
+      "crouch_idle": "hunkered_idle",
+      "crouch_fire": "fire_hunkered",
+      "crouch_exit": "rise_from_hunkered",
+      "prone_enter": "lie_down",
+      "prone_idle": "prone_idle",
+      "prone_fire": "fire_prone",
+      "prone_exit": "rise_from_prone",
+      "death": "death_armed",
+      "death_unarmed": "death"
+    },
+    "move_speeds": {
+      "walk": 1.5,
+      "run": 3.0
+    }
+  }
+}

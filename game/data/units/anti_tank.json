@@ -1,0 +1,29 @@
+{
+  "name": "Anti-Tank Team",
+  "category": "infantry",
+  "speed": 3.2,
+  "sight": 38,
+  "radius": 0.5,
+  "height": 1.7,
+  "cost": {
+    "manpower": 80,
+    "fuel": 10,
+    "build_time": 6
+  },
+  "weapon": {
+    "class": "rocket",
+    "range": 30,
+    "reload": 5.5,
+    "dispersion": 0.03,
+    "penetration": 110,
+    "blast_radius": 1.5
+  },
+  "visual": {
+    "model": "soldier",
+    "parts": [
+      "helmet",
+      "gear",
+      "tube"
+    ]
+  }
+}

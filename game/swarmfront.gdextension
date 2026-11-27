@@ -1,0 +1,14 @@
+[configuration]
+
+entry_symbol = "swarmfront_library_init"
+compatibility_minimum = "4.5"
+reloadable = false
+
+[libraries]
+
+macos.debug = "res://bin/libswarmfront.template_debug.dylib"
+macos.release = "res://bin/libswarmfront.template_release.dylib"
+linux.debug.x86_64 = "res://bin/libswarmfront.template_debug.so"
+linux.release.x86_64 = "res://bin/libswarmfront.template_release.so"
+windows.debug.x86_64 = "res://bin/swarmfront.template_debug.dll"
+windows.release.x86_64 = "res://bin/swarmfront.template_release.dll"

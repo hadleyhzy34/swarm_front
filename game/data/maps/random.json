@@ -1,0 +1,8 @@
+{
+  "name": "Random",
+  "description": "A new fair map from every seed (tools/play.sh --map=random --seed=N). Knobs below are optional; leave one out to let the seed decide.",
+  "generator": "random",
+  "random": {
+    "rivers": 1
+  }
+}

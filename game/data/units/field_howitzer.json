@@ -1,0 +1,32 @@
+{
+  "name": "Field Howitzer",
+  "category": "vehicle",
+  "armor": {
+    "front": 10,
+    "rear": 10
+  },
+  "speed": 2.6,
+  "turn_rate": 1.2,
+  "sight": 32,
+  "radius": 1.8,
+  "height": 1.9,
+  "mass": 15,
+  "cost": {
+    "manpower": 130,
+    "fuel": 60,
+    "build_time": 16
+  },
+  "weapon": {
+    "class": "howitzer",
+    "range": 130,
+    "min_range": 28,
+    "reload": 8.0,
+    "dispersion": 0.035,
+    "penetration": 70,
+    "blast_radius": 7.0,
+    "indirect": true
+  },
+  "visual": {
+    "placeholder": "artillery"
+  }
+}

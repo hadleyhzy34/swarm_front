@@ -1,0 +1,23 @@
+[project]
+name = "swarmfront"
+version = "0.1.0"
+description = "Swarmfront: Python bindings to the C++ simulation, and agent training (docs/01_milestones/02_AI_AGENTS.md)"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "torch>=2.4",
+]
+
+[dependency-groups]
+dev = [
+    "nanobind>=2.4",   # builds python/swarmfront/_swarmfront (CMake option SF_BUILD_PYTHON)
+    "pytest>=8",
+]
+
+[tool.uv]
+# The C++ extension is built by CMake, not by a Python build backend: this file only pins the environment.
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]
+pythonpath = ["python"]

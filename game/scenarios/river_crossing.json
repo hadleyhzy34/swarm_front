@@ -1,0 +1,95 @@
+{
+  "name": "River Crossing",
+  "description": "Default skirmish: one company each side, Allies (player) vs Wehrmacht (AI) with German riflemen.",
+  "seed": 1944,
+  "teams": [
+    {
+      "name": "Allies",
+      "controller": "player",
+      "faction": "allies",
+      "manpower": 300,
+      "fuel": 120,
+      "units": [
+        {
+          "type": "german_rifleman_v2",
+          "count": 80,
+          "at": "hq",
+          "offset": [14, -4],
+          "per_row": 16,
+          "spacing": 2.5
+        },
+        {
+          "type": "medium_tank",
+          "count": 2,
+          "at": "hq",
+          "offset": [14, -6],
+          "per_row": 2,
+          "spacing": 9
+        },
+        { "type": "field_howitzer", "count": 1, "at": "hq", "offset": [12, 9] },
+        {
+          "type": "rifleman",
+          "count": 6,
+          "at": "hq",
+          "offset": [24, 0],
+          "per_row": 6,
+          "spacing": 3
+        },
+        {
+          "type": "machine_gunner",
+          "count": 2,
+          "at": "hq",
+          "offset": [28, -6],
+          "per_row": 2
+        },
+        {
+          "type": "anti_tank",
+          "count": 2,
+          "at": "hq",
+          "offset": [28, 6],
+          "per_row": 2
+        }
+      ]
+    },
+    {
+      "name": "Wehrmacht",
+      "controller": "ai",
+      "faction": "wehrmacht",
+      "manpower": 300,
+      "fuel": 120,
+      "units": [
+        {
+          "type": "medium_tank",
+          "count": 2,
+          "at": "hq",
+          "offset": [14, -6],
+          "per_row": 2,
+          "spacing": 9
+        },
+        { "type": "field_howitzer", "count": 1, "at": "hq", "offset": [12, 9] },
+        {
+          "type": "german_rifleman_v1",
+          "count": 6,
+          "at": "hq",
+          "offset": [24, 0],
+          "per_row": 6,
+          "spacing": 3
+        },
+        {
+          "type": "machine_gunner",
+          "count": 2,
+          "at": "hq",
+          "offset": [28, -6],
+          "per_row": 2
+        },
+        {
+          "type": "anti_tank",
+          "count": 2,
+          "at": "hq",
+          "offset": [28, 6],
+          "per_row": 2
+        }
+      ]
+    }
+  ]
+}
