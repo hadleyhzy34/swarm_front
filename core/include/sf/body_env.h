@@ -9,6 +9,14 @@
 //                                        (or, with aim_rate, aim yaw/pitch swing rates; see BodyEnvConfig)
 //   discrete   [kDiscCount]:            trigger (0/1), speed mode (walk/run/crawl), stance (stand/crouch/prone, or
 //                                        kStanceKeep: hold the current stance, or the one being changed to)
+// With body_arm (BodyEnvConfig; M3 §3.1, user decision 2026-11-28) the discrete actions are instead two choices that
+// decide which continuous values count (a parameterized action space, no deadzone needed):
+//   disc[kDiscArm]  arm:  nothing (weapon held still) / aim (swing the weapon: aim yaw/pitch rates) / trigger (fire
+//                         along the current aim). Aim only in a stationary body mode (treated as nothing otherwise).
+//   disc[kDiscBody] body: the mode to be in: walk / run / crawl (move: move fwd/left) / stand / crouch / prone (that
+//                         posture, no translation); choosing the current mode again keeps it (no separate "keep",
+//                         user decision 2026-11-28). Walk and run stand up, crawl lies down.
+//   disc[2] is ignored. Turn counts only with arm = nothing, so aiming or firing leaves the body still.
 // Timed mechanics run in the sim, not in the action: a stance change takes the type's enter/exit time (no moving or
 // firing meanwhile, the new target is only read once it is done); the trigger fires only when the reload is done,
 // the weapon is up (ready_time after running) and no stance change is under way. Otherwise it does nothing.
@@ -43,30 +51,45 @@
 namespace sf {
 
 // ---- Tasks (ADR 0015) ----
-enum TaskVerb : int { kTaskSurvive, kTaskMoveTo, kTaskCount };
+// SURVIVE: stay alive in an area. MOVE_TO: walk to a place. KILL_AT: kill a designated enemy (the target).
+// ENGAGE_FROM: go to a place and kill enemies from inside its area (user decision 2026-11-28, M3 §4).
+enum TaskVerb : int { kTaskSurvive, kTaskMoveTo, kTaskKillAt, kTaskEngageFrom, kTaskCount };
 
 // One row of reward weights. Every term is about this agent only; all weights are magnitudes (signs are fixed).
 struct TaskReward {
     float alive = 0.0f;     // + per step alive
     float death = 0.0f;     // - once, when it dies
     float friendly = 0.0f;  // - per own-side unit it killed
-    float kill = 0.0f;      // + per enemy it killed
-    float hit = 0.0f;       // + per round of it that hit an enemy
-    float progress = 0.0f;  // + walking distance gained towards the goal / distance at issue (sums to 1 on arrival)
+    float kill = 0.0f;      // + per enemy it killed (ENGAGE_FROM: only while inside the area)
+    float hit = 0.0f;       // + per round of it that hit an enemy (KILL_AT: the target only; ENGAGE_FROM: from inside)
+    float target_kill = 0.0f;  // + once, when it kills its KILL_AT target
+    float progress = 0.0f;  // + each new best walking distance gained / distance at issue (sums to <= 1 on arrival)
     float arrive = 0.0f;    // + once, on arrival
     float time = 0.0f;      // - per step until the task is done
     float outside = 0.0f;   // - per step x min(1, (d - r) / r) while farther than r from the anchor
 };
 
 // SURVIVE: alive, death, friendly fire, stay in the area. MOVE_TO: death, friendly fire, progress, arrival, time.
+// KILL_AT: death, target kill, hits on the target, time. ENGAGE_FROM: death, progress, arrival, time (until there),
+// then staying inside, kills and hits from inside.
 std::array<TaskReward, kTaskCount> default_task_rewards();
 const char* task_verb_name(int verb);
 int task_verb_from_name(const std::string& name);  // -1 if unknown
 
 struct TaskGenConfig {
-    float p_move_to = 0.0f;        // share of agents given a MOVE_TO at reset; the rest SURVIVE where they stand
+    float p_move_to = 0.0f;        // share of agents given a MOVE_TO at reset
+    float p_kill_at = 0.0f;        // ... a KILL_AT (needs enemies, e.g. dummies)
+    float p_engage_from = 0.0f;    // ... an ENGAGE_FROM; the rest (and any that found no valid task) SURVIVE in place
     float goal_min = 20.0f;        // straight-line distance of a MOVE_TO goal (m)
     float goal_max = 120.0f;
+    bool goal_log = false;         // MOVE_TO distance log-uniform in [goal_min, goal_max] (more short ones)
+    float kill_min = 10.0f;        // KILL_AT: target at this straight-line distance (m)
+    float kill_max = 40.0f;
+    float engage_min = 10.0f;      // ENGAGE_FROM: the place at this distance from the agent (m) ...
+    float engage_max = 60.0f;
+    float engage_radius = 5.0f;    // ... with this radius ...
+    float engage_enemy_min = 15.0f;  // ... and an enemy this far from the place (m)
+    float engage_enemy_max = 40.0f;
     float move_tolerance = 3.0f;   // arrived when the walking distance to the goal is below this (m)
     float survive_radius = 10.0f;  // SURVIVE area around the anchor (m)
 };
@@ -79,9 +102,16 @@ struct AgentTask {
     int field = -1;         // MOVE_TO: index of the goal's geodesic field
     float d0 = 0.0f;        // MOVE_TO: walking distance when issued
     float d_prev = 0.0f;    // MOVE_TO: walking distance after the last step
+    float d_best = 0.0f;    // MOVE_TO: smallest walking distance so far (progress pays only for beating it)
+    int target = -1;        // KILL_AT: the target's slot ...
+    uint32_t target_gen = 0;  // ... and generation (the slot may be reused)
+    bool arrived = false;   // ENGAGE_FROM: reached the area once
+    int kills_inside = 0;   // ENGAGE_FROM: kills made from inside the area
+    bool target_killed = false;  // KILL_AT: this agent killed the target this step
 };
 
-enum TaskFeature : int { kTkVerb, kTkAnchorX, kTkAnchorY, kTkRadius, kTkElapsed, kTkCount };
+// kTkTarget: KILL_AT target slot (an entities row), -1 otherwise; the observation flags that unit's seen token.
+enum TaskFeature : int { kTkVerb, kTkAnchorX, kTkAnchorY, kTkRadius, kTkElapsed, kTkTarget, kTkCount };
 
 // Static descriptor of an agent's unit type (ADR 0015 §4): what the unit is, not the state it is in.
 enum EmbodimentFeature : int {
@@ -105,6 +135,21 @@ struct BodyEnvConfig : SpawnSpec {
     // below it are exactly zero (rescaled outside), so a noisy policy can still stand still and let its aim settle.
     bool aim_rate = false;
     float deadzone = 0.0f;
+    // body_arm: the arm + body action choices above (needs aim_rate; use deadzone 0). Off: trigger, speed, stance.
+    bool body_arm = false;
+    // aim_command (with body_arm; user decision 2026-11-28): arm = aim is an aim *command*: the aim values are the
+    // direction to aim at relative to the body (x 60 deg yaw, x 15 deg pitch), and the env carries it out as one
+    // committed action: the weapon swings there and is held until it has been on target for aim_settle_hold s (at
+    // most aim_commit_max s), with the body still; actions are ignored meanwhile (proprio "aiming" = 1). Interrupts end
+    // it early: rounds passing close (under fire rises) or the KILL_AT target dying. Precision builds only while the
+    // weapon is aimed (UnitControl::aim_gated): arm = aim or trigger in a stationary mode; anything else lowers it.
+    bool aim_command = false;
+    float aim_settle_hold = 0.6f;
+    float aim_commit_max = 1.5f;
+    // Passive enemy dummies (task scenery, M3 §6; not opponents): side-1 units of the first unit type at random
+    // passable points of the spawn area, random heading and posture (stand / crouch / prone, as the type allows). They
+    // never move, turn or fire and are not agents. Use with one_side (side 0 = the agents).
+    int dummies = 0;
     TaskGenConfig tasks;
     // Reward weights per task verb (ADR 0015 §3, initial values to be confirmed before the P1 runs).
     std::array<TaskReward, kTaskCount> task_reward = default_task_rewards();
@@ -113,6 +158,13 @@ struct BodyEnvConfig : SpawnSpec {
 enum BodyCont : int { kContMoveFwd, kContMoveLeft, kContTurn, kContAimYaw, kContAimPitch, kContCount };
 enum BodyDisc : int { kDiscTrigger, kDiscSpeed, kDiscStance, kDiscCount };
 constexpr int kStanceKeep = 3;  // stance action: keep the current stance / finish the change under way
+// body_arm action set: disc[kDiscArm], disc[kDiscBody] (same slots as trigger and speed).
+constexpr int kDiscArm = 0, kDiscBody = 1;
+enum ArmAction : int { kArmNothing, kArmAim, kArmTrigger, kArmCount };
+enum BodyMode : uint8_t { kModeWalk, kModeRun, kModeCrawl, kModeStand, kModeCrouch, kModeProne, kModeCount };
+// The body choice is the mode itself (BodyAction == BodyMode).
+enum BodyAction : int { kBodyWalk, kBodyRun, kBodyCrawl, kBodyStand, kBodyCrouch, kBodyProne, kBodyCount };
+inline bool mode_moves(int m) { return m == kModeWalk || m == kModeRun || m == kModeCrawl; }
 
 enum ProprioFeature : int {
     kPrPosX, kPrPosY, kPrGroundZ, kPrEyeHeight,  // m
@@ -128,6 +180,8 @@ enum ProprioFeature : int {
     kPrLastWalk, kPrLastRun, kPrLastCrawl,
     kPrTargetStand, kPrTargetCrouch, kPrTargetProne,  // stance being changed to (= current stance when settled)
     kPrWeaponReady,                              // 1 = weapon up; else progress bringing it up after running
+    kPrModeWalk, kPrModeRun, kPrModeCrawl, kPrModeStand, kPrModeCrouch, kPrModeProne,  // body mode (body_arm only)
+    kPrAiming, kPrAimed,                         // aim_command: an aim commitment under way; the weapon is aimed
     kProprioCount
 };
 
@@ -194,10 +248,16 @@ public:
     const uint8_t* died() const { return died_.data(); }
     const int32_t* tasks_done() const { return tasks_done_.data(); }
     const int32_t* first_verb() const { return first_verb_.data(); }  // task verb each agent started with
+    // The agent's first MOVE_TO this episode: walking distance when issued (m, 0 if none) and seconds from issue to
+    // arrival (-1 if it hasn't arrived). For the P1a gate: arrival time vs the walking distance at top speed.
+    const float* first_d0() const { return first_d0_.data(); }
+    const float* first_arrive_s() const { return first_arrive_s_.data(); }
 
     // Give an agent a task (players, scenarios, tests). MOVE_TO: radius = arrival tolerance; returns false (and
     // leaves the task unchanged) if the goal can't be reached on foot. Outputs are refreshed.
     bool set_task(int team, int slot, int verb, Vec2 anchor, float radius);
+    // KILL_AT with target_slot (a live enemy unit) as the target.
+    bool set_kill_task(int team, int slot, int target_slot);
     const AgentTask& task_of(int team, int slot) const { return tasks_[static_cast<size_t>(team) * S_ + slot]; }
     // Walking distance (m) from p to the goal of geodesic field `field` (bilinear between free cells; inf if none).
     float geodesic_at(int field, Vec2 p) const;
@@ -217,8 +277,13 @@ private:
     bool is_agent(size_t s, int team) const;
     void build_static();
     void build_walkable();
+    void spawn_dummies(uint32_t seed);
+    // body_arm action set: one agent's arm + body choice and continuous values -> its UnitControl.
+    void control_body_arm(size_t i, size_t s, const float* c, const int32_t* d, float dz);
     void generate_tasks(uint32_t seed);
-    bool assign_move_to(size_t i, size_t slot, Vec2 goal, float tolerance);
+    bool assign_move_to(size_t i, size_t slot, Vec2 goal, float tolerance, int verb = kTaskMoveTo);
+    bool assign_kill(size_t i, size_t slot, size_t target);
+    void hand_over_to_survive(size_t i, Vec2 anchor);
     void write_outputs();
     bool check_end() const;
 
@@ -229,6 +294,12 @@ private:
     float spawn_spacing_ = 0.0f;
     std::vector<uint32_t> gen_at_start_, seen_;
     std::vector<uint8_t> agent_, known_, done_, died_, was_agent_;
+    std::vector<float> first_d0_, first_arrive_s_;
+    std::vector<uint8_t> mode_;                     // body_arm: each agent's body mode (BodyMode)
+    std::vector<uint8_t> dummy_;                    // [S] 1 = a passive dummy (never an agent)
+    // aim_command state per agent: committing, time in the commitment, the commanded direction, under fire before
+    std::vector<uint8_t> committing_, aimed_;
+    std::vector<float> commit_t_, aim_tgt_yaw_, aim_tgt_pitch_, under_fire_prev_;
     std::vector<float> proprio_, entities_, static_, reward_, task_out_, task_geo_, embod_;
     std::vector<int32_t> entity_type_, sight_, sight_n_, kills_, fkills_, shots_, hits_, steps_alive_, tasks_done_,
         first_verb_;

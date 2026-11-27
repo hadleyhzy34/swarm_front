@@ -19,46 +19,28 @@ by the env (the log-probability is of the unclipped sample, as usual for PPO).
 """
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 
 from .obs import CRITIC_GEO, ENT_F, MAP_C, SELF_F, UNIT_C, CropGeometry
 
-N_CONT = 5
-# trigger (0/1), speed (walk/run/crawl), stance change (keep / stand / crouch / prone). "Keep" holds the current
-# stance: an absolute stance head sampled at 10 Hz would restart a transition almost every step at initialisation,
-# and a soldier in transition can neither move nor fire.
-DISC = (2, 3, 4)
-# Stance: mostly keep. With +3 an untrained policy started a change about once a second and spent ~59% of the time
-# changing stance (no moving, no firing); with +6 it starts one about every 15 s (P = 3 / (e^6 + 3) per free step).
-INIT_BIAS = {2: [6.0, 0.0, 0.0, 0.0]}  # head index -> initial logit bias
+from .actions import (ACTION_SETS, CONT_HELD_VALUE, N_CONT, ActionSet, free_masks,  # noqa: F401 (re-exported)
+                      make_actions, to_env_disc)
+
 # Initial action noise (std) per continuous action: move fwd, move left, turn, aim yaw, aim pitch. Small on turn and
 # aim so that, with the env's deadzone, a sampled action can still hold the body and the weapon steady (aim settles).
 INIT_STD = (0.3, 0.3, 0.2, 0.15, 0.15)
+# Initial mean of move fwd (E5 P1a, user decision 2026-11-27). With a zero mean the noise points the move vector in a
+# new random direction every 0.1 s, so an untrained agent jitters in place and the MOVE_TO progress term rarely fires
+# (runs/nav_m1_smoke: no arrivals). A forward mean makes it walk and progress then follows its heading, so turning
+# towards the goal is what gets rewarded. 0 = the E4 behaviour.
+INIT_MOVE = 0.0
 
 
-# Committed (held) heads. A timed mechanic, once started, commits part of the action until it is over: during a stance
-# change the soldier can't move or fire (but can turn and aim); during a reload or while raising the weapon the
-# trigger does nothing. Those heads are *held* on such steps: not sampled (a fixed no-op action is sent), and they
-# add no log-probability and no entropy, so the decision that started the commitment is counted once and gets the
-# credit of the whole window through the advantage (semi-MDP / options view). Held masks come from the body state
-# alone, so a rollout replay recomputes them exactly.
-CONT_HELD_VALUE = 0.0   # move fwd/left while held: no move
-DISC_HELD_VALUE = (0, 0, 0)  # trigger off, walk, keep stance
-_CONTROL_DT = 0.1       # s per control step: a timer ending within the step counts as over
-
-
-def free_masks(self_feats: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Body features [N, SELF_F] -> (cont [N, 5], disc [N, 3]) bool: True = the head decides this step."""
-    changing = self_feats[:, 6] > 0.0                          # stance change under way
-    cooldown = self_feats[:, 10] * 2.0                         # s until the weapon can fire
-    ready = self_feats[:, 22] >= 0.999                         # weapon up (not raising it after running)
-    can_fire = ~changing & ready & (cooldown <= _CONTROL_DT)
-    free = ~changing
-    one = torch.ones_like(free)
-    cont = torch.stack([free, free, one, one, one], -1)        # move fwd, move left held; turn, aim free
-    disc = torch.stack([can_fire, free, free], -1)             # trigger, speed, stance
-    return cont, disc
+# Held (masked) heads, action sets and the env mapping live in actions.py; free_masks and to_env_disc are the
+# legacy set's, re-exported here.
 
 
 def mlp(i: int, h: int, o: int) -> nn.Sequential:
@@ -80,14 +62,26 @@ class ActorCritic(nn.Module):
     log-probabilities and entropies. A subclass builds its encoders, calls _init_heads, and implements
     encode(ob, crops) -> [N, hidden] (the GRU input)."""
 
-    def _init_heads(self, d: int, hidden: int, init_std: tuple, critic: str, critic_geo: CropGeometry) -> None:
+    def _init_heads(self, d: int, hidden: int, init_std: tuple, critic: str, critic_geo: CropGeometry,
+                    init_move: float = INIT_MOVE, state_std: bool = False) -> None:
+        """Call after _set_actions (the action set fixes the discrete heads).
+
+        state_std (user decision 2026-11-28): the action noise comes from a head on the GRU state, so the policy can be
+        calm when it wants to hold still and loose when it explores; off: one global noise level per action."""
         assert critic in ("own", "priv")
         self.hidden = hidden
         self.critic = critic
         self.gru = nn.GRUCell(hidden, hidden)
         self.mu = nn.Linear(hidden, N_CONT)
-        self.log_std = nn.Parameter(torch.tensor(init_std, dtype=torch.float32).log())
-        self.logits = nn.Linear(hidden, sum(DISC))
+        self.state_std = state_std
+        if state_std:
+            self.std_head = nn.Linear(hidden, N_CONT)
+            nn.init.zeros_(self.std_head.weight)
+            with torch.no_grad():
+                self.std_head.bias.copy_(torch.tensor(init_std, dtype=torch.float32).log())
+        else:
+            self.log_std = nn.Parameter(torch.tensor(init_std, dtype=torch.float32).log())
+        self.logits = nn.Linear(hidden, sum(self.actions.disc))
         if critic == "own":
             self.value = nn.Linear(hidden, 1)
         else:
@@ -95,69 +89,112 @@ class ActorCritic(nn.Module):
             self.value = nn.Sequential(nn.Linear(hidden + d, hidden), nn.ReLU(), nn.Linear(hidden, 1))
         nn.init.orthogonal_(self.mu.weight, 0.01)
         nn.init.zeros_(self.mu.bias)
+        assert -1.0 < init_move < 1.0
+        with torch.no_grad():
+            self.mu.bias[0] = math.atanh(init_move)              # mu = tanh(...): initial mean move fwd = init_move
         nn.init.orthogonal_(self.logits.weight, 0.01)
         nn.init.zeros_(self.logits.bias)
         with torch.no_grad():
             off = 0
-            for i, n in enumerate(DISC):
-                if i in INIT_BIAS:
-                    self.logits.bias[off:off + n] = torch.tensor(INIT_BIAS[i])
+            for i, n in enumerate(self.actions.disc):
+                if i in self.actions.init_bias:
+                    self.logits.bias[off:off + n] = torch.tensor(self.actions.init_bias[i])
                 off += n
+
+    def _set_actions(self, actions: str, disc_floor: float = 0.0, mode_bonus: float = 0.0,
+                     aim_command: bool = False) -> int:
+        """Pick the action set (actions.py); returns the number of body-mode features the body stream reads.
+
+        mode_bonus (body_arm): a learnable scalar added to the logit of the body option equal to the current mode, so
+        the mode persists unless the policy prefers a change (no separate "keep" option). 0 = off."""
+        self.actions: ActionSet = make_actions(actions, disc_floor, aim_command)
+        self.mode_bonus = (nn.Parameter(torch.tensor(float(mode_bonus)))
+                           if mode_bonus and self.actions.n_mode else None)
+        return self.actions.n_mode
+
+    def adjust_logits(self, logits: tuple, ob: dict) -> tuple:
+        """The current-mode bonus on the body choice (the last discrete head of body_arm)."""
+        if self.mode_bonus is None:
+            return logits
+        return logits[:-1] + (logits[-1] + self.mode_bonus * ob["mode"],)
+
+    def body_input(self, ob: dict, *parts: torch.Tensor) -> torch.Tensor:
+        """Body-stream input: the given body features, plus the body-mode one-hot if the action set has modes."""
+        extra = self.actions.body_extra(ob)
+        if extra is not None:
+            parts = parts + (extra,)
+        return torch.cat(parts, -1) if len(parts) > 1 else parts[0]
 
     def encode(self, ob: dict, crops: torch.Tensor) -> torch.Tensor:
         raise NotImplementedError
 
+    amp = False   # bf16 autocast for the encoders (perception, fusion, critic CNN) on CUDA; heads stay fp32
+
+    def _autocast(self, x: torch.Tensor):
+        return torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp and x.is_cuda)
+
+    def encode_amp(self, ob: dict, crops: torch.Tensor) -> torch.Tensor:
+        with self._autocast(crops):
+            x = self.encode(ob, crops)
+        return x.float()
+
     def heads(self, h: torch.Tensor, priv: torch.Tensor | None = None):
         """Actor heads and the value. priv: critic_maps rows (needed by the "priv" critic, ignored by "own")."""
         mu = torch.tanh(self.mu(h))
-        std = self.log_std.exp().expand_as(mu)
-        logits = torch.split(self.logits(h), DISC, -1)
+        std = (self.std_head(h).clamp(-4.0, 0.5).exp() if self.state_std else self.log_std.exp().expand_as(mu))
+        logits = torch.split(self.logits(h), self.actions.disc, -1)
         if self.critic == "own":
             v = self.value(h)
         else:
-            v = self.value(torch.cat([h, self.critic_cnn(priv)], -1))
+            with self._autocast(priv):
+                z = self.critic_cnn(priv)
+            v = self.value(torch.cat([h, z.float()], -1))
         return mu, std, logits, v.squeeze(-1)
 
-    @staticmethod
-    def log_prob(mu, std, logits, cont, disc, free=None) -> torch.Tensor:
-        """Joint log-probability of the free heads (free = free_masks(...), None = all free)."""
-        fc, fd = free if free is not None else (None, None)
-        lpc = torch.distributions.Normal(mu, std).log_prob(cont)
-        lp = (lpc * fc).sum(-1) if fc is not None else lpc.sum(-1)
-        for i, lg in enumerate(logits):
-            l = torch.distributions.Categorical(logits=lg).log_prob(disc[..., i])
-            lp = lp + (l * fd[..., i] if fd is not None else l)
-        return lp
+    def _masks(self, masks, logits):
+        if masks is None:
+            return None
+        if len(masks) == 2:                                   # (cont, disc) free masks: no option masked
+            return masks[0].float(), masks[1].float(), [None] * len(logits)
+        return masks
 
-    @staticmethod
-    def entropy(std, logits, free=None) -> tuple[torch.Tensor, torch.Tensor]:
-        fc, fd = free if free is not None else (None, None)
-        ec = torch.distributions.Normal(torch.zeros_like(std), std).entropy()
-        ent_c = (ec * fc).sum(-1) if fc is not None else ec.sum(-1)
-        ent_d = 0
-        for i, lg in enumerate(logits):
-            e = torch.distributions.Categorical(logits=lg).entropy()
-            ent_d = ent_d + (e * fd[..., i] if fd is not None else e)
-        return ent_c, ent_d
+    def log_prob(self, mu, std, logits, cont, disc, masks) -> torch.Tensor:
+        """Joint log-probability of the heads that count (masks = actions.masks(ob, disc), or legacy (cont, disc))."""
+        return self.actions.log_prob(mu, std, logits, cont, disc, self._masks(masks, logits))
+
+    def entropy(self, std, logits, masks) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.actions.entropy(std, logits, self._masks(masks, logits))
 
     @torch.no_grad()
     def act(self, ob: dict, crops: torch.Tensor, h: torch.Tensor, greedy: bool = False,
             priv: torch.Tensor | None = None):
-        """One control step for N rows. Returns (cont [N,5], disc [N,3], logprob [N], value [N], new h).
+        """One control step for N rows. Returns (cont [N,5], disc [N,H], logprob [N], value [N], new h).
         priv: the privileged critic's input (only for the value; the actions never depend on it).
 
-        Held heads (free_masks) get their fixed no-op value instead of a sample and add nothing to the log-prob."""
-        h = self.gru(self.encode(ob, crops), h)
+        Masked heads get their fixed no-op value instead of a sample and add nothing to the log-prob (actions.py)."""
+        h = self.gru(self.encode_amp(ob, crops), h)
         mu, std, logits, v = self.heads(h, priv)
-        cont = mu if greedy else mu + std * torch.randn_like(mu)
-        if greedy:
-            disc = torch.stack([lg.argmax(-1) for lg in logits], -1)
-        else:
-            disc = torch.stack([torch.distributions.Categorical(logits=lg).sample() for lg in logits], -1)
-        free = free_masks(ob["self"])
-        cont = torch.where(free[0], cont, torch.full_like(cont, CONT_HELD_VALUE))
-        disc = torch.where(free[1], disc, torch.tensor(DISC_HELD_VALUE, device=disc.device).expand_as(disc))
-        return cont, disc, self.log_prob(mu, std, logits, cont, disc, free), v, h
+        logits = self.adjust_logits(logits, ob)
+        cont, disc, masks = self.actions.sample(mu, std, logits, ob, greedy)
+        return cont, disc, self.log_prob(mu, std, logits, cont, disc, masks), v, h
+
+    @torch.no_grad()
+    def act_live(self, ob: dict, static: torch.Tensor, h: torch.Tensor, world_wh, geo, greedy: bool = False):
+        """act() on the live agent rows only (ob["agent"]); other rows get zero actions, log-prob and value and keep
+        their GRU state. Same results for the agents as act() on every row, at a fraction of the cost when most rows
+        are empty or dummies (one-side runs: 1024 agents in 4224 rows)."""
+        from .obs import critic_maps, crop_maps                                # local: obs imports nothing from here
+        R = ob["agent"].shape[0]
+        idx = ob["agent"].nonzero().squeeze(-1)
+        sub = {k: v[idx] for k, v in ob.items() if torch.is_tensor(v) and v.dim() > 0 and v.shape[0] == R}
+        priv = (critic_maps(static, ob["pose"], ob["self"], ob["agent"], idx, world_wh)
+                if self.critic == "priv" else None)
+        c, d, lp, v, hn = self.act(sub, crop_maps(static, sub["pose"], world_wh, geo), h[idx], greedy, priv)
+        cont = torch.zeros(R, c.shape[1], device=c.device, dtype=c.dtype)
+        disc = torch.zeros(R, d.shape[1], device=d.device, dtype=d.dtype)
+        logp, value, h = torch.zeros(R, device=c.device), torch.zeros(R, device=c.device), h.clone()
+        cont[idx], disc[idx], logp[idx], value[idx], h[idx] = c, d, lp, v, hn
+        return cont, disc, logp, value, h
 
     def initial_state(self, n: int, device) -> torch.Tensor:
         return torch.zeros(n, self.hidden, device=device)
@@ -167,16 +204,19 @@ class EgoPolicy(ActorCritic):
     """The E3/E4 policy (runs ego1-ego4): body embedding + perception, MLP fusion. No task or embodiment input."""
 
     def __init__(self, n_types: int, d: int = 128, hidden: int = 256, crop: CropGeometry = CropGeometry(),
-                 init_std: tuple = INIT_STD, critic: str = "own", critic_geo: CropGeometry = CRITIC_GEO):
+                 init_std: tuple = INIT_STD, critic: str = "own", critic_geo: CropGeometry = CRITIC_GEO,
+                 init_move: float = INIT_MOVE, actions: str = "legacy", disc_floor: float = 0.0,
+                 mode_bonus: float = 0.0, aim_command: bool = False, state_std: bool = False):
         super().__init__()
+        n_mode = self._set_actions(actions, disc_floor, mode_bonus, aim_command)
         self.type_emb = nn.Embedding(n_types + 1, 16)
         self.ent = mlp(ENT_F + 16, d, d)
-        self.body = mlp(SELF_F, d, d)
+        self.body = mlp(SELF_F + n_mode, d, d)
         self.null = nn.Parameter(torch.zeros(1, 1, d))
         self.attn = nn.MultiheadAttention(d, 4, batch_first=True)
         self.cnn = conv_encoder(MAP_C, crop.rows, crop.cols, d)
         self.fuse = mlp(3 * d, hidden, hidden)
-        self._init_heads(d, hidden, init_std, critic, critic_geo)
+        self._init_heads(d, hidden, init_std, critic, critic_geo, init_move, state_std)
 
     # The encoder has two parts so that perception can later be swapped (a student trained to reproduce the
     # perception latent from another input, with the rest of the policy frozen; M3 E6):
@@ -193,15 +233,6 @@ class EgoPolicy(ActorCritic):
 
     def encode(self, ob: dict, crops: torch.Tensor) -> torch.Tensor:
         """ob: rows of build() (self, ent, ent_type, ent_mask), crops [N, MAP_C, k, k] -> [N, hidden]."""
-        b = self.body(ob["self"])                                                   # [N, d]
+        b = self.body(self.body_input(ob, ob["self"]))                              # [N, d]
         return self.fuse(torch.cat([b, self.perceive(ob, crops, b)], -1))
 
-
-def to_env_disc(disc: torch.Tensor, self_feats: torch.Tensor | None = None) -> torch.Tensor:
-    """Policy discrete actions [N, 3] -> BodyEnv discrete actions [N, 3] (trigger, speed, stance).
-
-    Stance choice 0 = keep: BodyEnv's STANCE_KEEP (3), which holds the current stance or finishes the change under way.
-    (Mapping keep to the current stance one-hot was wrong during a change: the stance flips only when the change is
-    done, so the old stance became the new target and the soldier changed straight back.) 1..3 = stand/crouch/prone."""
-    stance = torch.where(disc[:, 2] == 0, torch.full_like(disc[:, 2], 3), disc[:, 2] - 1)
-    return torch.stack([disc[:, 0], disc[:, 1], stance], -1).int()

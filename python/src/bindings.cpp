@@ -29,7 +29,8 @@ float TaskReward::* reward_term(const std::string& name) {
     static const std::pair<const char*, float TaskReward::*> terms[] = {
         {"alive", &TaskReward::alive}, {"death", &TaskReward::death}, {"friendly", &TaskReward::friendly},
         {"kill", &TaskReward::kill}, {"hit", &TaskReward::hit}, {"progress", &TaskReward::progress},
-        {"arrive", &TaskReward::arrive}, {"time", &TaskReward::time}, {"outside", &TaskReward::outside}};
+        {"arrive", &TaskReward::arrive}, {"time", &TaskReward::time}, {"outside", &TaskReward::outside},
+        {"target_kill", &TaskReward::target_kill}};
     for (const auto& [n, p] : terms)
         if (name == n) return p;
     throw std::invalid_argument("unknown reward term: " + name);
@@ -42,7 +43,7 @@ int verb_of(const std::string& name) {
 }
 
 std::vector<std::string> reward_term_names() {
-    return {"alive", "death", "friendly", "kill", "hit", "progress", "arrive", "time", "outside"};
+    return {"alive", "death", "friendly", "kill", "hit", "progress", "arrive", "time", "outside", "target_kill"};
 }
 
 template <typename T>
@@ -276,6 +277,8 @@ public:
         d["died"] = view(env_.died(), {T, S}, self);
         d["tasks_done"] = view(env_.tasks_done(), {T, S}, self);
         d["first_verb"] = view(env_.first_verb(), {T, S}, self);
+        d["first_d0"] = view(env_.first_d0(), {T, S}, self);
+        d["first_arrive_s"] = view(env_.first_arrive_s(), {T, S}, self);
         return d;
     }
     nb::object static_layers(nb::handle self) {
@@ -379,6 +382,11 @@ NB_MODULE(_swarmfront, m) {
         .def_rw("random_map", &BodyEnvConfig::random_map)
         .def_rw("aim_rate", &BodyEnvConfig::aim_rate)
         .def_rw("deadzone", &BodyEnvConfig::deadzone)
+        .def_rw("body_arm", &BodyEnvConfig::body_arm)
+        .def_rw("dummies", &BodyEnvConfig::dummies)
+        .def_rw("aim_command", &BodyEnvConfig::aim_command)
+        .def_rw("aim_settle_hold", &BodyEnvConfig::aim_settle_hold)
+        .def_rw("aim_commit_max", &BodyEnvConfig::aim_commit_max)
         .def_rw("tasks", &BodyEnvConfig::tasks)
         // Per-task reward weights (magnitudes; signs are fixed by the term), e.g. set_reward("move_to", "time", 0.002)
         .def("set_reward", [](BodyEnvConfig& c, const std::string& verb, const std::string& term, float v) {
@@ -399,8 +407,18 @@ NB_MODULE(_swarmfront, m) {
     nb::class_<TaskGenConfig>(m, "TaskGenConfig")
         .def(nb::init<>())
         .def_rw("p_move_to", &TaskGenConfig::p_move_to)
+        .def_rw("p_kill_at", &TaskGenConfig::p_kill_at)
+        .def_rw("p_engage_from", &TaskGenConfig::p_engage_from)
         .def_rw("goal_min", &TaskGenConfig::goal_min)
         .def_rw("goal_max", &TaskGenConfig::goal_max)
+        .def_rw("goal_log", &TaskGenConfig::goal_log)
+        .def_rw("kill_min", &TaskGenConfig::kill_min)
+        .def_rw("kill_max", &TaskGenConfig::kill_max)
+        .def_rw("engage_min", &TaskGenConfig::engage_min)
+        .def_rw("engage_max", &TaskGenConfig::engage_max)
+        .def_rw("engage_radius", &TaskGenConfig::engage_radius)
+        .def_rw("engage_enemy_min", &TaskGenConfig::engage_enemy_min)
+        .def_rw("engage_enemy_max", &TaskGenConfig::engage_enemy_max)
         .def_rw("move_tolerance", &TaskGenConfig::move_tolerance)
         .def_rw("survive_radius", &TaskGenConfig::survive_radius);
 
@@ -421,6 +439,9 @@ NB_MODULE(_swarmfront, m) {
         .def("state_hash", [](const PyBodyEnv& e) { return e.env().world().state_hash(); })
         // Give one agent a task: verb "survive" (anchor = area centre, radius = area radius) or "move_to"
         // (anchor = goal, radius = arrival tolerance). False if not an agent, or the goal can't be reached on foot.
+        .def("set_kill_task", [](PyBodyEnv& e, int team, int slot, int target_slot) {
+                 return e.env().set_kill_task(team, slot, target_slot);
+             }, "team"_a, "slot"_a, "target_slot"_a)
         .def("set_task", [](PyBodyEnv& e, int team, int slot, const std::string& verb, float x, float y, float radius) {
                  return e.env().set_task(team, slot, verb_of(verb), Vec2{x, y}, radius);
              }, "team"_a, "slot"_a, "verb"_a, "x"_a, "y"_a, "radius"_a);

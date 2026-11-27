@@ -12,8 +12,9 @@ machine (a plain copy elsewhere), not tracked by git.
   rows, geodesic goal distance, embodiment descriptor. Trainer: `python -m swarmfront_rl.ego.train`
   (`python/swarmfront_rl/ego/`); policy `FusionPolicy` (`ego/fusion.py`): perception, task, embodiment and body
   streams with separate encoders, joined only in a fusion transformer.
-- Training plan: phases P0–P4 (M3 §6): skills first (P1a `MOVE_TO`, P1b kill tasks vs dummies, P1c survival), then
-  all tasks combined in self-play (P2), in one network with a gated task mix. P0 (plumbing) under way.
+- Training plan (M3 §6): tasks mixed early in one network (user decision 2026-11-28): every task enters the mix as
+  soon as the env supports it (now `MOVE_TO`, `SURVIVE`, `KILL_AT`, `ENGAGE_FROM` vs passive dummies; run `mix1`),
+  gates are readouts, an entropy floor keeps action options alive; self-play (P2) later.
 - Perception: own eye-height sight as tokens + map crop masked to the 120° field of view (+5 m all round).
   Pixel perception / distillation is optional (ADR 0014, M3 §7).
 - Critic: GRU state + privileged all-round 80 × 80 m map with all units (`--critic priv`, training only; M3 §5).
@@ -22,10 +23,17 @@ machine (a plain copy elsewhere), not tracked by git.
 
 ## Standing decisions (from the user)
 - Aim direction and trigger are actions; nothing auto-fires for controlled units.
+- Actions: a body choice (walk/run/crawl/stand/crouch/prone; no "keep", but a learnable current-mode logit bonus,
+  +4 at start) and an arm choice (nothing/aim/trigger) gate the
+  continuous move / turn / aim values; masked heads get no gradient; no deadzone; turn only with arm = nothing, no aim
+  on the move, firing on the move allowed (M3 §3.1, `ego/actions.py`). Arm = aim is a committed aim command (a
+  direction; the env swings and holds until settled; no decisions meanwhile, credited via GAE λ = 1); precision only
+  while aimed (hip fire otherwise); state-dependent action noise.
 - Ego-centric RL: each agent is rewarded and judged on its own; no team reward terms (ADR 0013).
 - Rewards are designed per task instruction: each verb has its own terms (e.g. the default `SURVIVE` gets no
-  geodesic progress term) (ADR 0015). The initial weights in M3 §4 are a proposal awaiting confirmation.
+  geodesic progress term) (ADR 0015). The initial weights in M3 §4 are confirmed for P1a (2026-11-27); later rows still need confirmation.
 - Infantry only for now; vehicles and aircraft later.
+- No friendly fire: a teammate in the line of fire blocks the round unharmed; HE splash spares the own side.
 - No scripted, random or heuristic *agent* opponents; passive dummies as task scenery are fine.
 - Keep the survival bonus (the `alive` term of the `SURVIVE` row) for now; tune it later.
 - Reward or action-design changes: propose with evidence and ask first.

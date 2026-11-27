@@ -18,7 +18,7 @@ import torch
 import torch.nn as nn
 
 from .obs import CRITIC_GEO, EMB_F, ENT_F, MAP_C, REL_F, SELF_F, TASK_F, CropGeometry
-from .policy import INIT_STD, ActorCritic, mlp
+from .policy import INIT_MOVE, INIT_STD, ActorCritic, mlp
 
 N_VERBS = 8        # room for the planned verbs (ADR 0015 §2) without changing the weights' shapes
 TASK_ARGS = 2      # argument tokens per task: place (anchor + radius), status (age)
@@ -54,12 +54,16 @@ class MapTokens(nn.Module):
 class FusionPolicy(ActorCritic):
     def __init__(self, n_types: int, d: int = 128, hidden: int = 256, layers: int = 2, heads: int = 4,
                  crop: CropGeometry = CropGeometry(), init_std: tuple = INIT_STD, critic: str = "priv",
-                 critic_geo: CropGeometry = CRITIC_GEO):
+                 critic_geo: CropGeometry = CRITIC_GEO, init_move: float = INIT_MOVE, actions: str = "legacy",
+                 disc_floor: float = 0.0, task_pointer: bool = False, mode_bonus: float = 0.0,
+                 aim_command: bool = False, state_std: bool = False):
         super().__init__()
+        n_mode = self._set_actions(actions, disc_floor, mode_bonus, aim_command)
         self.d = d
-        # perception
+        # perception; task_pointer: each seen-unit token also carries "this is my task's target" (the unit argument)
+        self.task_pointer = task_pointer
         self.type_emb = nn.Embedding(n_types + 1, 16)
-        self.ent = mlp(ENT_F + 16, d, d)
+        self.ent = mlp(ENT_F + 16 + int(task_pointer), d, d)
         self.map = MapTokens(crop, d)
         # task: a verb token and one token per argument; each argument has a role per (verb, slot)
         self.verb_emb = nn.Embedding(N_VERBS, d)
@@ -70,7 +74,7 @@ class FusionPolicy(ActorCritic):
         self.embod = mlp(EMB_F, d, d)
         self.own_type = nn.Embedding(n_types + 1, d)     # 0 = unknown (dropped): the descriptor has to carry it
         nn.init.zeros_(self.own_type.weight)
-        self.body = mlp(SELF_F + REL_F, d, d)
+        self.body = mlp(SELF_F + REL_F + n_mode, d, d)
         # fusion
         self.stream = nn.Parameter(torch.zeros(len(STREAMS), d))
         nn.init.normal_(self.stream, std=0.02)
@@ -79,14 +83,17 @@ class FusionPolicy(ActorCritic):
         self.fusion = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
         self.norm = nn.LayerNorm(d)
         self.out = nn.Sequential(nn.Linear(d, hidden), nn.ReLU())
-        self._init_heads(d, hidden, init_std, critic, critic_geo)
+        self._init_heads(d, hidden, init_std, critic, critic_geo, init_move, state_std)
 
     def _s(self, name: str) -> torch.Tensor:
         return self.stream[STREAMS.index(name)]
 
     def perceive(self, ob: dict, crops: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """What the agent perceives -> tokens [N, K + P, d] and their padding mask [N, K + P] (True = empty)."""
-        e = self.ent(torch.cat([ob["ent"], self.type_emb(ob["ent_type"])], -1)) + self._s("unit")
+        parts = [ob["ent"], self.type_emb(ob["ent_type"])]
+        if self.task_pointer:
+            parts.append(ob["ent_target"][..., None])
+        e = self.ent(torch.cat(parts, -1)) + self._s("unit")
         m = self.map(crops) + self._s("map")
         pad = torch.cat([~ob["ent_mask"], torch.zeros(m.shape[:2], dtype=torch.bool, device=m.device)], 1)
         return torch.cat([e, m], 1), pad
@@ -106,9 +113,32 @@ class FusionPolicy(ActorCritic):
         per, per_pad = self.perceive(ob, crops)
         task = self.task_tokens(ob["task_verb"], ob["task"])
         emb = (self.embod(ob["embod"]) + self.own_type(ob["type"]))[:, None] + self._s("embodiment")
-        body = self.body(torch.cat([ob["self"], ob["self_rel"]], -1))[:, None] + self._s("body")
+        body = self.body(self.body_input(ob, ob["self"], ob["self_rel"]))[:, None] + self._s("body")
         cls = self._s("cls").expand(n, 1, self.d)
         x = torch.cat([cls, task, emb, body, per], 1)
         head = torch.zeros(n, x.shape[1] - per.shape[1], dtype=torch.bool, device=x.device)
         x = self.fusion(x, src_key_padding_mask=torch.cat([head, per_pad], 1))
         return self.out(self.norm(x[:, 0]))
+
+
+class BlindMlpPolicy(ActorCritic):
+    """Ablation only (M3 E5 P1a, 2026-11-28): the same task, embodiment and body inputs as FusionPolicy, through a
+    plain MLP, with no perception (blind to walls, hedges and other units). Measures what the fusion stack costs on a
+    task whose answer is in the task and body features alone. Not a candidate policy: ADR 0015 needs perception."""
+
+    def __init__(self, n_types: int, d: int = 128, hidden: int = 256, init_std: tuple = INIT_STD,
+                 critic: str = "priv", critic_geo: CropGeometry = CRITIC_GEO, init_move: float = INIT_MOVE,
+                 actions: str = "legacy", disc_floor: float = 0.0, mode_bonus: float = 0.0,
+                 aim_command: bool = False, state_std: bool = False, **_):
+        super().__init__()
+        n_in = (N_VERBS + 4 * N_FREQ + 4 + 1 + EMB_F + SELF_F + REL_F +
+                self._set_actions(actions, disc_floor, mode_bonus, aim_command))
+        self.net = nn.Sequential(nn.Linear(n_in, hidden), nn.ReLU(), nn.Linear(hidden, hidden), nn.ReLU())
+        self._init_heads(d, hidden, init_std, critic, critic_geo, init_move, state_std)
+
+    def encode(self, ob: dict, crops: torch.Tensor) -> torch.Tensor:
+        task = ob["task"]
+        verb = nn.functional.one_hot(ob["task_verb"].clamp(0, N_VERBS - 1), N_VERBS).float()
+        x = self.body_input(ob, verb, fourier(task[:, 0:2]), task[:, 2:4], task[:, 5:6], torch.ones_like(task[:, :1]),
+                            task[:, 4:5], ob["embod"], ob["self"], ob["self_rel"])
+        return self.net(x)

@@ -12,10 +12,10 @@ from dataclasses import dataclass, field
 import torch
 
 from .obs import MAP_C, UNIT_C, CRITIC_GEO, CropGeometry, critic_maps, crop_maps
-from .policy import ActorCritic, free_masks
+from .policy import ActorCritic
 
-OB_KEYS = ("self", "ent", "ent_type", "ent_mask", "pose")
-TASK_KEYS = ("task_verb", "task", "embod", "self_rel", "type")   # task / embodiment streams (FusionPolicy, ADR 0015)
+OB_KEYS = ("self", "ent", "ent_type", "ent_mask", "pose", "mode", "arm")
+TASK_KEYS = ("task_verb", "task", "embod", "self_rel", "type", "ent_target")   # task / embodiment streams (FusionPolicy, ADR 0015)
 
 
 def ob_keys(ob: dict) -> tuple:
@@ -50,8 +50,9 @@ class Rollout:
     value: list = field(default_factory=list)
     reward: list = field(default_factory=list)
     done: list = field(default_factory=list)
+    decision: list = field(default_factory=list)       # [T][R] bool: a head counted (False: a committed step)
 
-    def add(self, ob: dict, static_id: int, cont, disc, logp, value, reward, done) -> None:
+    def add(self, ob: dict, static_id: int, cont, disc, logp, value, reward, done, decision=None) -> None:
         for k in ob_keys(ob):
             self.ob.setdefault(k, []).append(ob[k])
         self.static_id.append(static_id)
@@ -62,16 +63,21 @@ class Rollout:
         self.value.append(value)
         self.reward.append(reward)
         self.done.append(done)
+        self.decision.append(torch.ones_like(done) if decision is None else decision)
 
     def stacked(self) -> dict:
         out = {k: torch.stack(v) for k, v in self.ob.items()}
-        for k in ("valid", "cont", "disc", "logp", "value", "reward", "done"):
+        for k in ("valid", "cont", "disc", "logp", "value", "reward", "done", "decision"):
             out[k] = torch.stack(getattr(self, k))
         return out
 
 
-def compute_gae(reward, done, value, valid, last_value, gamma, lam):
-    """[T, R] tensors (done/valid bool), last_value [R] -> advantages, returns. Zero where not an agent."""
+def compute_gae(reward, done, value, valid, last_value, gamma, lam, decision=None):
+    """[T, R] tensors (done/valid bool), last_value [R] -> advantages, returns. Zero where not an agent.
+
+    decision [T, R] bool (optional): False on committed steps (no head counted). The trace is not decayed into such a
+    step (lambda = 1), so the decision that started a commitment gets the whole commitment's outcome, as one step of a
+    semi-MDP would; discounting still follows time (gamma per control step)."""
     T = reward.shape[0]
     adv = torch.zeros_like(reward)
     last = torch.zeros_like(last_value)
@@ -79,7 +85,8 @@ def compute_gae(reward, done, value, valid, last_value, gamma, lam):
         next_v = last_value if t == T - 1 else value[t + 1]
         nonterminal = (~done[t]).float()
         delta = reward[t] + gamma * next_v * nonterminal - value[t]
-        last = (delta + gamma * lam * nonterminal * last) * valid[t].float()
+        lam_t = lam if decision is None or t == T - 1 else torch.where(decision[t + 1], lam, 1.0)
+        last = (delta + gamma * lam_t * nonterminal * last) * valid[t].float()
         adv[t] = last
     return adv, adv + value
 
@@ -104,7 +111,7 @@ def evaluate_rows(policy: ActorCritic, d: dict, rows: torch.Tensor, h0: torch.Te
         sel = (sid == i).nonzero().squeeze(-1)
         if sel.numel():
             crops[sel] = crop_maps(st, ob["pose"][sel], world_wh, geo)
-    x = policy.encode(ob, crops).reshape(T, n, -1)
+    x = policy.encode_amp(ob, crops).reshape(T, n, -1)
     keep = keep_mask(d["valid"][:, rows], d["done"][:, rows])
     h = h0[rows]
     outs = []
@@ -121,11 +128,12 @@ def evaluate_rows(policy: ActorCritic, d: dict, rows: torch.Tensor, h0: torch.Te
                                   world_wh, cg)
         priv = priv.reshape(T * n, *priv.shape[2:])
     mu, std, logits, v = policy.heads(hs, priv)
+    logits = policy.adjust_logits(logits, ob)                          # current-mode bonus (body_arm)
     cont = d["cont"][:, rows].reshape(T * n, -1)
     disc = d["disc"][:, rows].reshape(T * n, -1)
-    free = free_masks(ob["self"])                                     # held heads, recomputed from the body state
-    lp = policy.log_prob(mu, std, logits, cont, disc, free)
-    ent_c, ent_d = policy.entropy(std, logits, free)
+    masks = policy.actions.masks(ob, disc)                            # recomputed from the stored obs and actions
+    lp = policy.log_prob(mu, std, logits, cont, disc, masks)
+    ent_c, ent_d = policy.entropy(std, logits, masks)
     shape = (T, n)
     return lp.reshape(shape), v.reshape(shape), ent_c.reshape(shape), ent_d.reshape(shape)
 
@@ -134,11 +142,14 @@ def ppo_update(policy: ActorCritic, opt, ro: Rollout, last_value: torch.Tensor, 
                geo: CropGeometry) -> dict:
     d = ro.stacked()
     d["static_id"] = ro.static_id
-    adv, ret = compute_gae(d["reward"], d["done"], d["value"], d["valid"], last_value, cfg.gamma, cfg.lam)
+    adv, ret = compute_gae(d["reward"], d["done"], d["value"], d["valid"], last_value, cfg.gamma, cfg.lam,
+                           d["decision"])
     vm = d["valid"].float()
+    pm = (d["valid"] & d["decision"]).float()                 # the policy loss counts decision steps only
     nv = vm.sum().clamp(min=1.0)
-    mean = (adv * vm).sum() / nv
-    std = (((adv - mean) ** 2 * vm).sum() / nv).sqrt().clamp(min=1e-6)
+    npm = pm.sum().clamp(min=1.0)
+    mean = (adv * pm).sum() / npm
+    std = (((adv - mean) ** 2 * pm).sum() / npm).sqrt().clamp(min=1e-6)
     adv_n = (adv - mean) / std
     rows_all = d["valid"].any(0).nonzero().squeeze(-1)          # rows that were agents at some step
     stats = {"policy_loss": 0.0, "value_loss": 0.0, "entropy_cont": 0.0, "entropy_disc": 0.0, "approx_kl": 0.0,
@@ -149,15 +160,17 @@ def ppo_update(policy: ActorCritic, opt, ro: Rollout, last_value: torch.Tensor, 
         for s in range(0, perm.numel(), cfg.minibatch_rows):
             rows = perm[s:s + cfg.minibatch_rows]
             lp, v, ec, ed = evaluate_rows(policy, d, rows, ro.h0, ro.statics, world_wh, geo)
-            m = vm[:, rows]
+            m = vm[:, rows]                                       # value: every live step
             n = m.sum().clamp(min=1.0)
+            mp = pm[:, rows]                                      # policy, entropy: decision steps
+            n_p = mp.sum().clamp(min=1.0)
             a = adv_n[:, rows]
             ratio = (lp - d["logp"][:, rows]).exp()
             pg = -torch.min(ratio * a, ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * a)
-            policy_loss = (pg * m).sum() / n
+            policy_loss = (pg * mp).sum() / n_p
             value_loss = (((v - ret[:, rows]) ** 2) * m).sum() / n
-            ent_c = (ec * m).sum() / n
-            ent_d = (ed * m).sum() / n
+            ent_c = (ec * mp).sum() / n_p
+            ent_d = (ed * mp).sum() / n_p
             loss = policy_loss + cfg.value_coef * value_loss - cfg.ent_coef_cont * ent_c - cfg.ent_coef_disc * ent_d
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -165,8 +178,8 @@ def ppo_update(policy: ActorCritic, opt, ro: Rollout, last_value: torch.Tensor, 
             opt.step()
             with torch.no_grad():
                 lr_ = lp - d["logp"][:, rows]
-                stats["approx_kl"] += float((((ratio - 1) - lr_) * m).sum() / n)
-                stats["clip_frac"] += float((((ratio - 1).abs() > cfg.clip).float() * m).sum() / n)
+                stats["approx_kl"] += float((((ratio - 1) - lr_) * mp).sum() / n_p)
+                stats["clip_frac"] += float((((ratio - 1).abs() > cfg.clip).float() * mp).sum() / n_p)
             stats["policy_loss"] += policy_loss.item()
             stats["value_loss"] += value_loss.item()
             stats["entropy_cont"] += ent_c.item()

@@ -62,7 +62,7 @@ enum class BodyPart : uint8_t { None = 0, Head, Torso, Legs, Hull };
 struct ShotEvent {
     Vec2 from, to;        // muzzle and actual impact/end point of the sampled projectile
     WeaponClass cls;
-    ShotOutcome outcome;  // Blocked = stopped by a building/trees; Hit = structure damaged
+    ShotOutcome outcome;  // Blocked = stopped by a building/trees/cover or a teammate (no friendly fire); Hit = structure damaged
     HitKind hit = HitKind::None;   // aimed shots: what the ray reached first
     BodyPart part = BodyPart::None;
     float z_from = 0.0f, z_to = 0.0f;  // aimed shots: heights (m above sea level) of muzzle and end point
@@ -80,6 +80,11 @@ struct UnitControl {
     float aim_pitch = 0.0f;         // weapon pitch (rad, + = up), clamped to +-kMaxAimPitch
     bool trigger = false;           // fire when able (cooldown done, weapon ready, not changing stance)
     Stance stance = Stance::Stand;  // target stance (falls back to what the unit type has)
+    // Aim gating (M3 §3.1, user decision 2026-11-28): with aim_gated, precision (the settle timer) builds only while
+    // the weapon is aimed (aimed = true), held still, with the body still; otherwise the timer stays at 0, so a shot
+    // fired without aiming first is a hip shot (2.5x spread). Off: any stillness settles (the earlier rule).
+    bool aim_gated = false;
+    bool aimed = false;
 };
 
 constexpr float kMaxAimYaw = 1.0472f;    // 60 degrees
@@ -92,6 +97,7 @@ struct DeathEvent {
     UnitType type;
     uint8_t team;
     UnitId killer = kNoUnit;  // shooter whose hit took the last integrity point (kNoUnit if unknown)
+    UnitId unit = kNoUnit;    // the unit that died
 };
 
 struct ProductionItem {

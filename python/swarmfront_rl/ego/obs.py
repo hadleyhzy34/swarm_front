@@ -182,9 +182,17 @@ def build(obs: dict) -> dict:
     feats = seen_unit_features(pose, side, ent) * mask[..., None]
     etype = torch.where(mask, obs["entity_type"][idx].long() + 1, torch.zeros_like(idx))  # 0 = padding
     out = {"self": body_features(prop), "ent": feats, "ent_type": etype, "ent_mask": mask, "pose": pose,
-           "agent": obs["agent"].reshape(R)}
+           "agent": obs["agent"].reshape(R),
+           # body mode one-hot (walk, run, crawl, stand, crouch, prone): set by the body_arm action set, else 0
+           "mode": prop[:, PR["mode_walk"]:PR["mode_walk"] + 6],
+           # aim_command: (an aim commitment under way, the weapon is aimed), else 0
+           "arm": prop[:, PR["aiming"]:PR["aiming"] + 2]}
     if "task" in obs:
-        out["task_verb"], out["task"] = task_features(pose, obs["task"].reshape(R, -1))
+        task_raw = obs["task"].reshape(R, -1)
+        out["task_verb"], out["task"] = task_features(pose, task_raw)
+        # unit pointer (ADR 0015 §2): flags the seen-unit token of this agent's KILL_AT target (-1 = no target)
+        tgt = task_raw[:, TK["target"]].round().long()
+        out["ent_target"] = ((idx == tgt[:, None]) & mask & (tgt[:, None] >= 0)).float()
         emb = obs["embodiment"].reshape(R, -1)
         out["embod"] = embodiment_features(emb)
         out["self_rel"] = relative_body(prop, emb)

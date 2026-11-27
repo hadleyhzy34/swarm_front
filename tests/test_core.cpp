@@ -1240,6 +1240,372 @@ TEST(body_env_move_to_arrives_and_hands_over_to_survive) {
     CHECK((env.task_of(0, s).anchor - (p0 + f * 10.0f)).length() < 1e-4f);  // SURVIVE where it was sent
 }
 
+TEST(body_env_move_to_pays_only_new_best_progress) {
+    // Walking away from the goal costs only time; walking back over the lost ground pays nothing until the agent is
+    // closer than it has ever been.
+    BodyEnvConfig cfg;
+    cfg.units = {{"rifleman", 20}};
+    BodyEnv env(cfg);
+    const int s = agent_with_open_ground_ahead(env, 14.0f);
+    CHECK(s >= 0);
+    if (s < 0) return;
+    const World& w = env.world();
+    const Vec2 p0 = w.pos(static_cast<size_t>(s)), f = dir_from_angle(w.heading[static_cast<size_t>(s)]);
+    CHECK(env.set_task(0, s, kTaskMoveTo, p0 + f * 10.0f, 3.0f));
+    const float d0 = env.task_of(0, s).d0;
+    const TaskReward& rw = cfg.task_reward[kTaskMoveTo];
+    BodyActions a(env.slots());
+    for (int i = 0; i < kTeams * env.slots(); ++i) a.disc[static_cast<size_t>(i) * kDiscCount + kDiscStance] = kStanceKeep;
+    drive_forward(a, s);
+    a.cont[static_cast<size_t>(s) * kContCount + kContMoveFwd] = -1.0f;  // back away from the goal
+    double away = 0.0;
+    for (int n = 0; n < 30; ++n) {
+        env.step(a.cont.data(), a.disc.data());
+        away += env.reward()[s] + rw.time;  // what the progress term paid
+    }
+    const float d_away = env.task_of(0, s).d_prev;
+    a.cont[static_cast<size_t>(s) * kContCount + kContMoveFwd] = 1.0f;  // now walk to it
+    double back = 0.0;
+    int n = 0;
+    for (; n < 120 && env.task_of(0, s).verb == kTaskMoveTo; ++n) {
+        env.step(a.cont.data(), a.disc.data());
+        back += env.reward()[s] + rw.time;
+    }
+    back -= rw.arrive;
+    std::printf("    MOVE_TO 10 m: backed off to %.1f m (paid %.3f), then arrived in %d steps (paid %.3f)\n", d_away,
+                away, n, back);
+    CHECK(d_away > d0 + 1.0f);                       // it really walked away
+    CHECK(std::fabs(away) < 1e-6);                   // ... and that cost only time
+    CHECK(env.task_of(0, s).verb == kTaskSurvive);   // arrived
+    CHECK(back > (d0 - 3.5f) / d0 && back < (d0 - 2.0f) / d0);  // only the ground beyond the best distance paid
+}
+
+TEST(body_env_body_arm_choices_gate_the_continuous_actions) {
+    // body_arm action set: the body choice decides whether the move counts, the arm choice whether the turn and the
+    // weapon swing count; keep holds the mode; no deadzone needed.
+    std::vector<std::string> errors;
+    load_unit_types_dir(std::string(SF_SOURCE_DIR) + "/game/data/units", &errors);  // a type that can lie down
+    BodyEnvConfig cfg;
+    cfg.units = {{"german_rifleman_v1", 20}};
+    cfg.one_side = true;
+    cfg.aim_rate = true;
+    cfg.body_arm = true;
+    BodyEnv env(cfg);
+    const int s = agent_with_open_ground_ahead(env, 14.0f);
+    CHECK(s >= 0);
+    if (s < 0) return;
+    const World& w = env.world();
+    const size_t us = static_cast<size_t>(s);
+    BodyActions a(env.slots());
+    float* c = a.cont.data() + us * kContCount;
+    int32_t* d = a.disc.data() + us * kDiscCount;
+    auto run = [&](int steps) { for (int n = 0; n < steps; ++n) env.step(a.cont.data(), a.disc.data()); };
+    auto mode = [&]() {
+        const float* p = env.proprio() + us * kProprioCount;
+        for (int m = 0; m < kModeCount; ++m) if (p[kPrModeWalk + m] > 0.5f) return m;
+        return -1;
+    };
+    CHECK(mode() == kModeStand);
+    // stand + a move input: no translation; arm nothing + turn input: turns in place
+    d[kDiscBody] = kBodyStand;
+    c[kContMoveFwd] = 1.0f;
+    c[kContTurn] = 0.1f;  // small: a deadzone of 0.25 would have swallowed it
+    Vec2 p0 = w.pos(us);
+    float h0 = w.heading[us];
+    run(5);
+    CHECK((w.pos(us) - p0).length() < 0.05f);
+    CHECK(std::fabs(wrap_angle(w.heading[us] - h0)) > 0.3f);
+    // aim: the turn no longer counts, the weapon swings
+    d[kDiscArm] = kArmAim;
+    c[kContAimYaw] = 0.5f;
+    h0 = w.heading[us];
+    run(3);
+    CHECK(std::fabs(wrap_angle(w.heading[us] - h0)) < 1e-4f);
+    CHECK(env.proprio()[us * kProprioCount + kPrAimYaw] > 0.2f);
+    // walk (chosen every step): moves; aim is ignored on the move (the weapon stays where it was)
+    const float yaw = env.proprio()[us * kProprioCount + kPrAimYaw];
+    c[kContTurn] = 0.0f;
+    d[kDiscBody] = kBodyWalk;
+    p0 = w.pos(us);
+    run(10);
+    CHECK(mode() == kModeWalk);
+    const float walked = (w.pos(us) - p0).length();
+    CHECK(walked > 1.0f);
+    CHECK(std::fabs(env.proprio()[us * kProprioCount + kPrAimYaw] - yaw) < 1e-4f);
+    // run is faster than walk
+    d[kDiscBody] = kBodyRun;
+    p0 = w.pos(us);
+    run(10);
+    CHECK(mode() == kModeRun && (w.pos(us) - p0).length() > 1.5f * walked);
+    // prone: lies down and stays put
+    d[kDiscBody] = kBodyProne;
+    run(40);
+    p0 = w.pos(us);
+    run(5);
+    std::printf("    body_arm: walked %.2f m in 1 s; prone %d, still %.3f m\n", walked, w.stance[us],
+                (w.pos(us) - p0).length());
+    CHECK(mode() == kModeProne && w.stance[us] == static_cast<uint8_t>(Stance::Prone));
+    CHECK((w.pos(us) - p0).length() < 0.05f);
+    unit_registry().reset_to_builtin();
+}
+
+TEST(body_env_dummies_are_passive_scenery_that_can_be_shot) {
+    // Passive dummies (M3 §6): side-1 units that are not agents, never move, keep their posture; agents can kill them.
+    std::vector<std::string> errors;
+    load_unit_types_dir(std::string(SF_SOURCE_DIR) + "/game/data/units", &errors);  // a type that crouches and lies
+    BodyEnvConfig cfg;
+    cfg.units = {{"german_rifleman_v1", 60}};
+    cfg.one_side = true;
+    cfg.dummies = 60;
+    cfg.spawn_extent = 0.4f;
+    cfg.max_ticks = 2000;
+    BodyEnv env(cfg);
+    const int S = env.slots();
+    const World& w = env.world();
+    int agents = 0, dummies = 0, postures[3] = {0, 0, 0};
+    std::vector<std::pair<size_t, Vec2>> start;
+    for (int t = 0; t < kTeams; ++t)
+        for (int s = 0; s < S; ++s) agents += env.agent()[static_cast<size_t>(t * S + s)];
+    for (size_t s = 0; s < w.slot_count(); ++s)
+        if (w.alive[s] && w.team_of[s] == 1 &&
+            unit_def(static_cast<UnitType>(w.type_of[s])).category != Category::Structure) {  // not the inert HQ
+            ++dummies;
+            ++postures[std::min<int>(w.stance[s], 2)];
+            start.emplace_back(s, w.pos(s));
+        }
+    CHECK(agents == 60 && dummies == 60);
+    CHECK(postures[0] > 5 && postures[1] > 5 && postures[2] > 5);
+    BodyActions a(S);
+    int kills = 0;
+    for (int n = 0; n < 300; ++n) {
+        aim_at_first_seen_enemy(env, a);
+        const BodyStepInfo info = env.step(a.cont.data(), a.disc.data());
+        kills += info.kills[0];
+        if (info.episode_over) break;
+    }
+    int moved = 0, alive = 0;
+    float max_shift = 0.0f;
+    for (const auto& [s, p0] : start)
+        if (w.alive[s]) {
+            ++alive;
+            const float m = (w.pos(s) - p0).length();
+            max_shift = std::max(max_shift, m);
+            moved += m > 0.01f;
+        }
+    std::printf("    60 dummies (%d standing, %d crouched, %d prone): %d killed by a scripted test driver in 30 s, "
+                "%d of the rest shifted (at most %.2f m)\n", postures[0], postures[1], postures[2], kills, moved, max_shift);
+    CHECK(kills > 0 && alive + kills == 60);
+    CHECK(max_shift < 1.0f);  // no walking; units spawned overlapping are pushed apart by the sim's separation
+    unit_registry().reset_to_builtin();
+}
+
+namespace {
+// Test driver (verification only): agent i turns and aims at the unit in slot u and fires once the aim is on it.
+void aim_at_slot(const BodyEnv& env, BodyActions& a, size_t i, int u) {
+    const float* p = env.proprio() + i * kProprioCount;
+    const float* e = env.entities() + static_cast<size_t>(u) * kEntityCount;
+    const float dx = e[kEnX] - p[kPrPosX], dy = e[kEnY] - p[kPrPosY];
+    const float rel = wrap_angle(std::atan2(dy, dx) - std::atan2(p[kPrHeadingSin], p[kPrHeadingCos]));
+    const float tz = e[kEnZ] + (e[kEnStance] > 1.5f ? 0.15f : e[kEnStance] > 0.5f ? 0.72f : 1.18f);
+    const float pitch = std::atan2(tz - (p[kPrGroundZ] + p[kPrEyeHeight] - 0.1f), std::sqrt(dx * dx + dy * dy));
+    float* c = a.cont.data() + i * kContCount;
+    c[kContAimYaw] = clamp(rel / kMaxAimYaw, -1.0f, 1.0f);
+    c[kContAimPitch] = clamp(pitch / kMaxAimPitch, -1.0f, 1.0f);
+    c[kContTurn] = std::fabs(rel) > 0.8f * kMaxAimYaw ? (rel > 0 ? 1.0f : -1.0f) : 0.0f;
+    a.disc[i * kDiscCount + kDiscTrigger] = std::fabs(rel) < kMaxAimYaw && std::fabs(p[kPrAimYaw] - rel) < 0.05f;
+}
+
+BodyEnvConfig dummy_world(int agents, int dummies) {
+    std::vector<std::string> errors;
+    load_unit_types_dir(std::string(SF_SOURCE_DIR) + "/game/data/units", &errors);
+    BodyEnvConfig cfg;
+    cfg.units = {{"german_rifleman_v1", agents}};
+    cfg.one_side = true;
+    cfg.dummies = dummies;
+    cfg.spawn_extent = 0.4f;
+    cfg.max_ticks = 4000;
+    return cfg;
+}
+}  // namespace
+
+TEST(body_env_kill_at_pays_the_target_kill_and_hands_over) {
+    // KILL_AT: the target's slot is exported in the task row; hits on the target and its kill pay; then SURVIVE.
+    BodyEnvConfig cfg = dummy_world(40, 40);
+    BodyEnv env(cfg);
+    World& w = env.world();
+    const int S = env.slots();
+    int s = -1, target = -1;  // an agent and a dummy 8-25 m from it that it sees
+    for (int a = 0; a < S && s < 0; ++a) {
+        if (!env.agent()[static_cast<size_t>(a)]) continue;
+        for (size_t u = 0; u < w.slot_count() && s < 0; ++u) {
+            if (!w.alive[u] || w.team_of[u] != 1 || unit_def(static_cast<UnitType>(w.type_of[u])).category == Category::Structure)
+                continue;
+            const float d = (w.pos(u) - w.pos(static_cast<size_t>(a))).length();
+            if (d > 8.0f && d < 25.0f && w.unit_sees(static_cast<size_t>(a), u)) { s = a; target = static_cast<int>(u); }
+        }
+    }
+    CHECK(s >= 0);
+    if (s < 0) { unit_registry().reset_to_builtin(); return; }
+    CHECK(env.set_kill_task(0, s, target));
+    const size_t i = static_cast<size_t>(s);
+    CHECK(static_cast<int>(env.task()[i * kTkCount + kTkTarget]) == target);
+    CHECK(static_cast<int>(env.task()[i * kTkCount + kTkVerb]) == kTaskKillAt);
+    const TaskReward& rw = cfg.task_reward[kTaskKillAt];
+    BodyActions a(S);
+    double sum = 0.0;
+    int n = 0;
+    for (; n < 400 && env.task_of(0, s).verb == kTaskKillAt; ++n) {
+        std::fill(a.cont.begin(), a.cont.end(), 0.0f);
+        std::fill(a.disc.begin(), a.disc.end(), 0);
+        for (int k = 0; k < kTeams * S; ++k) a.disc[static_cast<size_t>(k) * kDiscCount + kDiscStance] = kStanceKeep;
+        aim_at_slot(env, a, i, target);
+        env.step(a.cont.data(), a.disc.data());
+        sum += env.reward()[i];
+    }
+    const int hits = env.hits()[i];
+    std::printf("    KILL_AT: target killed after %d steps with %d hits of %d shots; return %.3f\n", n, hits,
+                env.shots()[i], sum);
+    CHECK(env.task_of(0, s).verb == kTaskSurvive && env.tasks_done()[i] == 1 && !w.alive[static_cast<size_t>(target)]);
+    CHECK(std::fabs(sum - (rw.target_kill + rw.hit * hits - rw.time * (n - 1))) < 0.01);  // the kill step pays no time
+    CHECK(static_cast<int>(env.task()[i * kTkCount + kTkTarget]) == -1);
+    unit_registry().reset_to_builtin();
+}
+
+TEST(body_env_engage_from_places_have_an_enemy_in_range) {
+    // ENGAGE_FROM: the generator puts the place 10-60 m from the agent with an enemy 15-40 m from the place.
+    BodyEnvConfig cfg = dummy_world(80, 80);
+    cfg.tasks.p_engage_from = 1.0f;
+    BodyEnv env(cfg);
+    const World& w = env.world();
+    const int S = env.slots();
+    int given = 0, ok = 0, agents = 0;
+    for (int s = 0; s < S; ++s) {
+        if (!env.agent()[static_cast<size_t>(s)]) continue;
+        ++agents;
+        const AgentTask& tk = env.task_of(0, s);
+        if (tk.verb != kTaskEngageFrom) continue;
+        ++given;
+        const float d = (tk.anchor - w.pos(static_cast<size_t>(s))).length();
+        float nearest = 1e9f;
+        for (size_t u = 0; u < w.slot_count(); ++u)
+            if (w.alive[u] && w.team_of[u] == 1 && unit_def(static_cast<UnitType>(w.type_of[u])).category != Category::Structure)
+                nearest = std::min(nearest, (w.pos(u) - tk.anchor).length());
+        ok += d >= 10.0f && d <= 60.0f && nearest <= 40.0f && tk.radius == 5.0f;
+    }
+    std::printf("    ENGAGE_FROM: %d of %d agents got one, %d with the place and an enemy in range\n", given, agents, ok);
+    CHECK(given >= agents * 3 / 4 && ok == given);
+    unit_registry().reset_to_builtin();
+}
+
+TEST(body_env_engage_from_kills_pay_inside_the_area_only) {
+    // The same kill pays nothing from outside the area and +kill once the agent has walked into it.
+    auto run = [](bool go_inside, double* kill_reward, int* done) {
+        BodyEnvConfig cfg = dummy_world(40, 40);
+        BodyEnv env(cfg);
+        World& w = env.world();
+        const int S = env.slots();
+        int s = -1, target = -1;
+        for (int a = 0; a < S && s < 0; ++a) {
+            if (!env.agent()[static_cast<size_t>(a)]) continue;
+            for (size_t u = 0; u < w.slot_count() && s < 0; ++u) {
+                if (!w.alive[u] || w.team_of[u] != 1 ||
+                    unit_def(static_cast<UnitType>(w.type_of[u])).category == Category::Structure)
+                    continue;
+                const float d = (w.pos(u) - w.pos(static_cast<size_t>(a))).length();
+                if (d > 14.0f && d < 25.0f && w.unit_sees(static_cast<size_t>(a), u)) { s = a; target = static_cast<int>(u); }
+            }
+        }
+        if (s < 0) return false;
+        const size_t i = static_cast<size_t>(s);
+        const Vec2 p0 = w.pos(i), to_t = (w.pos(static_cast<size_t>(target)) - p0) * (1.0f / (w.pos(static_cast<size_t>(target)) - p0).length());
+        // inside: a place 7 m towards the target (radius 5: walk ~2 m); outside: 30 m the other way
+        const Vec2 place = go_inside ? p0 + to_t * 7.0f : w.map().nearest_passable(p0 - to_t * 30.0f, MoveClass::Foot);
+        if (!env.set_task(0, s, kTaskEngageFrom, place, 5.0f)) return false;
+        BodyActions a(S);
+        *kill_reward = 0.0;
+        for (int n = 0; n < 500 && w.alive[static_cast<size_t>(target)]; ++n) {
+            std::fill(a.cont.begin(), a.cont.end(), 0.0f);
+            std::fill(a.disc.begin(), a.disc.end(), 0);
+            for (int k = 0; k < kTeams * S; ++k) a.disc[static_cast<size_t>(k) * kDiscCount + kDiscStance] = kStanceKeep;
+            if (go_inside && !env.task_of(0, s).arrived) {  // walk to the place first (no firing)
+                const float* pr = env.proprio() + i * kProprioCount;
+                const Vec2 d = env.task_of(0, s).anchor - Vec2{pr[kPrPosX], pr[kPrPosY]};
+                const float c = pr[kPrHeadingCos], sn = pr[kPrHeadingSin], l = std::max(d.length(), 1e-3f);
+                a.cont[i * kContCount + kContMoveFwd] = (d.x * c + d.y * sn) / l;
+                a.cont[i * kContCount + kContMoveLeft] = (-d.x * sn + d.y * c) / l;
+            } else {
+                aim_at_slot(env, a, i, target);
+            }
+            const int before = env.kills()[i];
+            env.step(a.cont.data(), a.disc.data());
+            if (env.kills()[i] > before) *kill_reward += env.reward()[i];
+        }
+        *done = env.tasks_done()[i];
+        unit_registry().reset_to_builtin();
+        return !w.alive[static_cast<size_t>(target)];
+    };
+    double out_r = 0.0, in_r = 0.0;
+    int out_done = 0, in_done = 0;
+    const bool out_ok = run(false, &out_r, &out_done), in_ok = run(true, &in_r, &in_done);
+    std::printf("    ENGAGE_FROM: the kill step pays %.3f from outside (successes %d), %.3f from inside (successes %d)\n",
+                out_r, out_done, in_r, in_done);
+    CHECK(out_ok && in_ok);
+    CHECK(out_r < 0.2 && out_done == 0);   // outside: only the time cost (and hits don't count either)
+    CHECK(in_r > 0.8 && in_done == 1);     // inside: +1 for the kill (+0.1 for the hit)
+    unit_registry().reset_to_builtin();
+}
+
+TEST(body_env_aim_command_is_one_committed_action_and_only_aiming_gives_precision) {
+    // aim_command: arm = aim with a direction starts a commitment (actions ignored, proprio "aiming" = 1) that lasts
+    // the swing plus aim_settle_hold; precision (aim_still) builds only while aimed; arm = nothing lowers the weapon.
+    std::vector<std::string> errors;
+    load_unit_types_dir(std::string(SF_SOURCE_DIR) + "/game/data/units", &errors);
+    BodyEnvConfig cfg;
+    cfg.units = {{"german_rifleman_v1", 20}};
+    cfg.one_side = true;
+    cfg.aim_rate = true;
+    cfg.body_arm = true;
+    cfg.aim_command = true;
+    BodyEnv env(cfg);
+    int s = -1;
+    for (int k = 0; k < env.slots() && s < 0; ++k) if (env.agent()[static_cast<size_t>(k)]) s = k;
+    const size_t i = static_cast<size_t>(s);
+    BodyActions a(env.slots());
+    float* c = a.cont.data() + i * kContCount;
+    int32_t* d = a.disc.data() + i * kDiscCount;
+    auto pr = [&](int f) { return env.proprio()[i * kProprioCount + f]; };
+    d[kDiscBody] = kBodyStand;
+    d[kDiscArm] = kArmAim;
+    c[kContAimYaw] = 0.5f;                       // aim 30 deg to the left
+    env.step(a.cont.data(), a.disc.data());
+    CHECK(pr(kPrAiming) == 1.0f);
+    d[kDiscArm] = kArmNothing;                   // ignored while committed
+    c[kContAimYaw] = -1.0f;
+    c[kContTurn] = 1.0f;
+    const float h0 = env.world().heading[i];
+    int steps = 1;
+    while (pr(kPrAiming) == 1.0f && steps < 40) { env.step(a.cont.data(), a.disc.data()); ++steps; }
+    std::printf("    aim command: committed for %d steps, aimed at %.1f deg, held still %.2f s\n", steps,
+                pr(kPrAimYaw) * 57.3f, pr(kPrAimStill));
+    CHECK(steps >= 6 && steps <= 10);            // ~0.13 s swing + 0.6 s hold, at 0.1 s per step
+    CHECK(std::fabs(pr(kPrAimYaw) - 0.5f * kMaxAimYaw) < 1e-3f);
+    CHECK(pr(kPrAimStill) >= 0.59f && pr(kPrAimed) == 1.0f);
+    CHECK(std::fabs(wrap_angle(env.world().heading[i] - h0)) < 1e-4f);  // the turn input was ignored
+    // nothing: the weapon is lowered, precision is lost (the turn counts again)
+    c[kContTurn] = 0.0f;
+    env.step(a.cont.data(), a.disc.data());
+    CHECK(pr(kPrAimStill) == 0.0f && pr(kPrAimed) == 0.0f && pr(kPrAiming) == 0.0f);
+    for (int n = 0; n < 40 && pr(kPrCooldown) > 0.0f; ++n) env.step(a.cont.data(), a.disc.data());  // weapon down
+    CHECK(pr(kPrAimStill) == 0.0f);
+    // trigger straight after: a hip shot (almost no settle time)
+    d[kDiscArm] = kArmTrigger;
+    env.step(a.cont.data(), a.disc.data());
+    std::printf("    hip shot: shots %d, aim still %.2f, cooldown %.2f, weapon ready %.2f\n", env.shots()[i],
+                pr(kPrAimStill), pr(kPrCooldown), pr(kPrWeaponReady));
+    CHECK(env.shots()[i] == 1 && pr(kPrAimStill) < 0.15f);
+    unit_registry().reset_to_builtin();
+}
+
 TEST(body_env_geodesic_goes_around_walls) {
     BodyEnvConfig cfg;
     cfg.units = {{"rifleman", 20}};
@@ -1460,18 +1826,44 @@ TEST(aimed_rays_hit_the_part_aimed_at) {
     unit_registry().reset_to_builtin();
 }
 
-TEST(friendlies_in_the_line_of_fire_are_hit) {
+TEST(friendlies_in_the_line_of_fire_block_the_round) {
+    // No friendly fire: a round that reaches a teammate stops there like cover and harms nobody (rounds that miss
+    // the teammate wide may still go on to the enemy).
     World w;
     w.new_game(15, false);
     Vec2 p;
     CHECK(find_open_lane(w, 25.0f, &p));
     const auto rif = static_cast<UnitType>(unit_registry().find("rifleman"));
-    const size_t a = static_cast<size_t>(w.slot_of(w.spawn(rif, 0, p, 0.0f)));
-    const size_t f = static_cast<size_t>(w.slot_of(w.spawn(rif, 0, p + Vec2{8.0f, 0.0f}, 0.0f)));
-    const size_t e = static_cast<size_t>(w.slot_of(w.spawn(rif, 1, p + Vec2{20.0f, 0.0f}, kPi)));
+    const UnitId ia = w.spawn(rif, 0, p, 0.0f);
+    const UnitId iff = w.spawn(rif, 0, p + Vec2{8.0f, 0.0f}, 0.0f);
+    const UnitId ie = w.spawn(rif, 1, p + Vec2{20.0f, 0.0f}, kPi);
+    const size_t a = static_cast<size_t>(w.slot_of(ia)), f = static_cast<size_t>(w.slot_of(iff));
+    const size_t e = static_cast<size_t>(w.slot_of(ie));
     w.refresh_visibility();  // rebuilds the spatial hash the ray uses to find units
     const World::RayHit h = ray_at(w, a, e, 1.15f);
-    CHECK(h.kind == HitKind::Unit && h.unit == static_cast<int>(f));
+    CHECK(h.kind == HitKind::Unit && h.unit == static_cast<int>(f));  // the geometry: the friend is in the way
+    for (UnitId id : {ia, iff, ie}) w.set_controlled(id, true);
+    const float dz = (w.map().surface_height(w.pos(f)) + 1.18f) - (w.map().surface_height(w.pos(a)) + w.muzzle_height(a));
+    UnitControl c;
+    c.aim_pitch = std::atan2(dz, 8.0f);
+    c.trigger = true;
+    w.set_control(ia, c);
+    int shots = 0, at_friend = 0, own_deaths = 0;
+    for (int i = 0; i < 30 * kTickRate; ++i) {
+        w.tick();
+        for (const ShotEvent& ev : w.drain_shots()) {
+            ++shots;
+            const Vec2 d = ev.to - w.pos(f);
+            if (ev.hit == HitKind::Unit && d.length() < 1.0f) {  // the round ended on the friend's body
+                ++at_friend;
+                CHECK(ev.outcome == ShotOutcome::Blocked && ev.target == -1);
+            }
+        }
+        for (const DeathEvent& d : w.drain_deaths()) own_deaths += d.team == 0;
+    }
+    std::printf("    %d shots, %d stopped by the friend unharmed, %d own-side deaths\n", shots, at_friend, own_deaths);
+    CHECK(shots >= 5 && at_friend >= 3);
+    CHECK(own_deaths == 0 && w.integrity[f] > 0);
 }
 
 TEST(buildings_stop_aimed_rays) {

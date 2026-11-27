@@ -57,20 +57,38 @@ cmake --build build && ./build/tests/sf_tests | tail -1 && PYTHONPATH=python .ve
 #    no enemies, random maps; fusion policy (task + embodiment + body + perception), privileged critic.
 #    --device auto picks cuda.
 mkdir -p runs
-PYTHONPATH=python nohup .venv/bin/python -m swarmfront_rl.ego.train --iters 500 --per-side 200 --max-ticks 1200 \
-    --random-map --one-side --p-move-to 1 --run runs/nav_gpu1 > runs/nav_gpu1.log 2>&1 &
-tail -f runs/nav_gpu1.log                                      # one line per iteration, one per finished episode
+#    Mixed tasks from the start (M3 §6, 2026-11-28): MOVE_TO / SURVIVE / KILL_AT / ENGAGE_FROM against passive dummies.
+PYTHONPATH=python nohup .venv/bin/python -m swarmfront_rl.ego.train --iters 400 --steps 32 --actions body_arm \
+    --disc-floor 0.003 --lr-final 0.3 --per-side 1024 --dummies 512 --minibatch-rows 64 --max-ticks 600 \
+    --random-map --one-side --p-move-to 0.35 --p-kill-at 0.3 --p-engage-from 0.2 --goal-min 5 --goal-max 120 \
+    --goal-log --save-every 50 --run runs/mix2 > runs/mix2.log 2>&1 &
+tail -f runs/mix2.log                                               # one line per iteration, one per finished episode
+# P1a gate on a checkpoint (new maps; greedy by default, --no-greedy samples as in training):
+PYTHONPATH=python .venv/bin/python -m swarmfront_rl.ego.eval_nav --ckpt runs/nav_gpu1_best/latest.pt
 
 # 5. back on the Mac: fetch the results
 rsync -a user@gpu-box:~/empire_earth/runs/ ./runs/
 ```
 - Task and reward flags:
-  - `--p-move-to`: share of agents given a MOVE_TO; the rest SURVIVE;
+  - `--p-move-to`, `--p-kill-at`, `--p-engage-from`: task shares per agent; the rest SURVIVE where they stand;
+  - `--dummies N`: passive enemy dummies (side 1, with `--one-side`), targets for KILL_AT / ENGAGE_FROM;
+  - `--goal-log`: MOVE_TO distances log-uniform (more short goals);
+  - `--disc-floor F`: entropy floor on the discrete choices; `--lr-final F`: linear learning-rate decay to F × lr;
+  - `--mode-bonus B` (default 4, body_arm): learnable bonus on the logit of the current body mode, so it persists;
+  - `--aim-command` (default on, body_arm): arm = aim is a committed aim command (direction); precision only while
+    aimed; GAE credits a commitment to the decision that started it. `--state-std` (default on): state-dependent noise;
+  - `--live-rows` (default on): the rollout runs the policy only on live agent rows; `--amp` (default on): bf16
+    encoders on CUDA. Together about 40% faster per iteration at 1024 agents (same results);
   - `--goal-min` / `--goal-max`: MOVE_TO goal distance (m);
-  - `--reward VERB.TERM=VALUE`: override one reward weight.
+  - `--reward VERB.TERM=VALUE`: override one reward weight;
+  - `--init-move` (default 0.6): initial mean of move fwd, so an untrained agent walks instead of jittering;
+  - `--init-from CKPT`: start from a checkpoint (policy + optimiser), e.g. the previous goal stage;
+  - `--actions` (default `body_arm`): a body choice (walk/run/crawl/stand/crouch/prone) and an arm choice
+    (nothing/aim/trigger) decide which continuous actions count, no deadzone (M3 §3.1). `legacy` = trigger/speed/stance
+    with a 0.25 deadzone (checkpoints before 2026-11-28 load with it automatically).
 - `--steps` is the rollout length and also the BPTT length (default 128 control steps = 12.8 s).
-- `--minibatch-rows` (default 96): the privileged critic adds ~0.35 GB per minibatch of 96 rows × 32 steps. Lower it
-  on the Mac at 128 steps.
+- `--minibatch-rows` (default 96): at 128 steps the fusion policy + privileged critic peak at ~11 GiB with 64 rows
+  (96 runs out of memory on the 16 GB 4060 Ti at 1024 agents). Lower it on the Mac.
 - `--arch ego` / `--critic own`: the E4 policy and the earlier critic (GRU state only). Outputs go to `--run`: `metrics.jsonl`, `ckpt_XXXX.pt`, `latest.pt`. After a code update, re-run step 1, then
 `cmake --build build` and the tests on the GPU machine.
 

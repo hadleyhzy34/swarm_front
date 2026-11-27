@@ -112,3 +112,41 @@ def test_tasks_rewards_and_embodiment_are_exported():
     assert np.allclose(r[task[:, 0] == 1], -0.005)               # standing still in MOVE_TO: only the time cost
     with pytest.raises(ValueError):
         cfg.set_reward("move_to", "nope", 1.0)
+
+
+def test_first_move_to_arrival_time_is_exported():
+    """A straight-line driver (verification only) reaches 5-8 m goals; arrival time and distance at issue are kept."""
+    import torch
+    from swarmfront_rl.ego.obs import build, to_torch
+    cfg = sf.BodyEnvConfig()
+    cfg.units = [("rifleman", 30)]
+    cfg.one_side = True
+    cfg.max_ticks = 400
+    cfg.tasks.p_move_to = 1.0
+    cfg.tasks.goal_min, cfg.tasks.goal_max = 5.0, 8.0
+    env = sf.BodyEnv(cfg, seed=3)
+    S = env.layout["slots"]
+    out = env.outcome
+    d0 = np.array(out["first_d0"]).copy()
+    mv = np.array(out["first_verb"]) == sf.task_verbs().index("move_to")
+    assert (d0[mv] > 3.0).all() and (d0[~mv] == 0).all()
+    assert (np.array(out["first_arrive_s"]) == -1).all()
+    disc = np.zeros((2, S, 3), np.int32)
+    disc[..., 1] = 1                                   # run
+    disc[..., 2] = sf._swarmfront.STANCE_KEEP
+    for _ in range(150):
+        ob = build(to_torch(env.obs, "cpu"))
+        uv = ob["task"][:, :2]
+        move = (uv / uv.norm(dim=-1, keepdim=True).clamp(min=1e-3)).numpy().reshape(2, S, 2)
+        cont = np.zeros((2, S, 5), np.float32)
+        cont[..., :2] = move
+        info = env.step(cont, disc)
+        if info["episode_over"]:
+            break
+    t = np.array(env.outcome["first_arrive_s"])
+    arrived = mv & (t >= 0)
+    assert arrived.sum() >= 0.8 * mv.sum()             # some goals sit behind cover; most are reached
+    speed = np.array(env.obs["embodiment"])[..., sf.body_embodiment_feature_names().index("speed")]
+    ratio = t[arrived] / ((d0[arrived] - cfg.tasks.move_tolerance) / speed[arrived])
+    # ~1.0 for this driver: the grid walking distance slightly overestimates open ground, so a few come in below 1
+    assert (ratio > 0.6).all() and 0.9 < np.median(ratio) < 1.3

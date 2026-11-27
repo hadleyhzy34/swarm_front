@@ -820,20 +820,19 @@ ShotOutcome World::resolve_hit(size_t shooter, size_t t, Vec2 from) {
     return integrity[t] == 0 ? ShotOutcome::Kill : ShotOutcome::Hit;
 }
 
-// High-explosive burst. Soft targets: kill probability (1 - d/R)^1.5 (halved for friendlies).
+// High-explosive burst. Soft targets: kill probability (1 - d/R)^1.5. Friendlies are unharmed (no friendly fire).
 // Armoured targets need a near-direct hit, against thin top armour (60% of rear armour).
 ShotOutcome World::detonate(size_t shooter, Vec2 p, size_t exclude) {
     const WeaponDef& w = def(type_of[shooter]).weapon;
     ShotOutcome result = ShotOutcome::Miss;
     query_radius(p, w.blast_radius + 5.0f, [&](size_t u) {
         aux_[u].under_fire = 4.0f;  // shelled nearby
-        if (u == exclude || integrity[u] == 0) return;
+        if (u == exclude || integrity[u] == 0 || team_of[u] == team_of[shooter]) return;
         const UnitDef& ud = def(type_of[u]);
         float d = dist(p, pos(u));
         if (is_soft(ud)) {
             if (d >= w.blast_radius) return;
-            float pk = std::pow(1.0f - d / w.blast_radius, 1.5f) * (team_of[u] == team_of[shooter] ? 0.5f : 1.0f) *
-                       stance_mult_blast(u);
+            float pk = std::pow(1.0f - d / w.blast_radius, 1.5f) * stance_mult_blast(u);
             if (rng_.next_float() < pk) {
                 --integrity[u];
                 aux_[u].last_hit_by = id_of(shooter);
@@ -931,7 +930,7 @@ void World::update_movement() {
 void World::kill(size_t s) {
     alive[s] = 0;
     moving[s] = 0;
-    deaths_.push_back({pos(s), heading[s], static_cast<UnitType>(type_of[s]), team_of[s], aux_[s].last_hit_by});
+    deaths_.push_back({pos(s), heading[s], static_cast<UnitType>(type_of[s]), team_of[s], aux_[s].last_hit_by, id_of(s)});
     const UnitDef& d = def(type_of[s]);
     if (d.category == Category::Vehicle)  // the hull stays, a little lower (turret and fittings gone)
         wrecks_.push_back({x[s], y[s], heading[s], d.radius, d.radius * 0.6f, 0.4f * d.height});
@@ -1021,7 +1020,8 @@ void World::update_controlled_body(size_t s) {
     const float dp = clamp(a.control.aim_pitch - a.aim_pitch, -step, step);
     a.aim_yaw += dy;
     a.aim_pitch += dp;
-    const bool disturbed = std::fabs(dy) > 1e-3f || std::fabs(dp) > 1e-3f || std::fabs(a.control.turn) > 0.05f;
+    const bool disturbed = std::fabs(dy) > 1e-3f || std::fabs(dp) > 1e-3f || std::fabs(a.control.turn) > 0.05f ||
+                           (a.control.aim_gated && !a.control.aimed);
     a.aim_still = disturbed ? 0.0f : a.aim_still + kDt;
     // Running stows a slung weapon; it takes ready_time to bring it up again.
     if (d.ready_time > 0.0f) {
@@ -1446,7 +1446,11 @@ void World::fire_aimed(size_t s) {
     const RayHit hit = trace_ray(o, dir, max_len, s, true);
     const Vec2 end{o[0] + dir[0] * hit.t, o[1] + dir[1] * hit.t};
     ShotOutcome outcome = ShotOutcome::Miss;
-    if (hit.kind == HitKind::Unit) outcome = resolve_part_hit(s, static_cast<size_t>(hit.unit), hit.part, pos(s));
+    // No friendly fire (user decision 2026-11-27, E5 P1a): a teammate in the line of fire stops the round like cover,
+    // without harm. Early in training an agent can't yet tell who is who; a hit on its own side was mostly noise.
+    const bool friend_hit = hit.kind == HitKind::Unit && team_of[static_cast<size_t>(hit.unit)] == team_of[s];
+    if (friend_hit) outcome = ShotOutcome::Blocked;
+    else if (hit.kind == HitKind::Unit) outcome = resolve_part_hit(s, static_cast<size_t>(hit.unit), hit.part, pos(s));
     else if (hit.kind == HitKind::Building || hit.kind == HitKind::Tree || hit.kind == HitKind::Cover) outcome = ShotOutcome::Blocked;
     // Near misses suppress: units within 2 m of the round's path end are "under fire".
     query_radius(end, 2.0f, [&](size_t u) { if (u != s) aux_[u].under_fire = 4.0f; });
@@ -1461,7 +1465,7 @@ void World::fire_aimed(size_t s) {
     ev.z_from = o[2];
     ev.z_to = o[2] + dir[2] * hit.t;
     ev.shooter = static_cast<int32_t>(s);
-    ev.target = hit.kind == HitKind::Unit ? hit.unit : -1;
+    ev.target = hit.kind == HitKind::Unit && !friend_hit ? hit.unit : -1;
     shots_.push_back(ev);
 }
 
