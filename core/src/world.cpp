@@ -909,10 +909,13 @@ void World::update_movement() {
         if (pl > 0.3f) push *= 0.3f / pl;
 
         Vec2 np = p + vel * kDt + push * 0.6f;
-        if (!map_.passable_at(np, mc)) {
+        // Controlled infantry can't walk through walls and hedges (a unit already overlapping one may walk out).
+        const bool walls = controlled[s] && d.category == Category::Infantry && !cover_blocks(p, d.radius);
+        auto free_at = [&](Vec2 q) { return map_.passable_at(q, mc) && !(walls && cover_blocks(q, d.radius)); };
+        if (!free_at(np)) {
             Vec2 nx{np.x, p.y}, ny{p.x, np.y};
-            if (map_.passable_at(nx, mc)) np = nx;
-            else if (map_.passable_at(ny, mc)) np = ny;
+            if (free_at(nx)) np = nx;
+            else if (free_at(ny)) np = ny;
             else if (map_.passable_at(p, mc)) np = p;
         }
         np.x = clamp(np.x, 0.1f, max_x);
@@ -1388,6 +1391,31 @@ void World::units_seen_by(size_t s, std::vector<uint32_t>& out) {
 void World::add_cover(const Prop& p) {
     map_.add_prop(p);
     build_prop_index();
+}
+
+bool World::cover_blocks(Vec2 p, float r) const {
+    if (prop_start_.empty()) return false;
+    const auto& props = map_.props();
+    const int x0 = clamp(static_cast<int>((p.x - r) / kPropBucket), 0, pw_ - 1);
+    const int x1 = clamp(static_cast<int>((p.x + r) / kPropBucket), 0, pw_ - 1);
+    const int y0 = clamp(static_cast<int>((p.y - r) / kPropBucket), 0, ph_ - 1);
+    const int y1 = clamp(static_cast<int>((p.y + r) / kPropBucket), 0, ph_ - 1);
+    for (int by = y0; by <= y1; ++by)
+        for (int bx = x0; bx <= x1; ++bx) {
+            const size_t b = static_cast<size_t>(by) * static_cast<size_t>(pw_) + static_cast<size_t>(bx);
+            for (uint32_t k = prop_start_[b]; k < prop_start_[b + 1]; ++k) {
+                const Prop& pr = props[prop_items_[k]];
+                if (pr.kind != Prop::Wall && pr.kind != Prop::Hedge) continue;
+                // disc vs oriented box: distance from p to the box in the box frame
+                const float c = std::cos(pr.rot), sn = std::sin(pr.rot);
+                const float dx = p.x - pr.x, dy = p.y - pr.y;
+                const float lx = std::fabs(dx * c + dy * sn) - 0.5f * pr.sx;
+                const float ly = std::fabs(-dx * sn + dy * c) - 0.5f * pr.sy;
+                const float ox = std::max(lx, 0.0f), oy = std::max(ly, 0.0f);
+                if (ox * ox + oy * oy < r * r) return true;
+            }
+        }
+    return false;
 }
 
 ShotOutcome World::resolve_part_hit(size_t shooter, size_t t, BodyPart part, Vec2 from) {

@@ -48,7 +48,8 @@ def test_no_trigger_no_shots_and_each_agent_gets_its_own_reward():
         assert sum(info["shots"]) == 0
         r = np.array(env.reward)
         alive = np.array(env.obs["agent"]).astype(bool)
-        assert np.allclose(r[alive], sf.BodyEnvConfig().w_alive) and np.all(r[~alive] == 0)
+        # every agent SURVIVEs where it stands (10 m area; walking 3 s stays inside): only the survival bonus
+        assert np.allclose(r[alive], sf.BodyEnvConfig().reward("survive", "alive")) and np.all(r[~alive] == 0)
     assert np.abs(np.array(env.obs["proprio"])[..., sf.proprio_feature_names().index("vel_fwd")]).max() > 0.5
 
 
@@ -84,3 +85,30 @@ def test_game_unit_types_with_stances():
         assert np.all(p[:, names.index("eye_height")] < 0.5)
     finally:
         sf.use_builtin_unit_types()
+
+
+def test_tasks_rewards_and_embodiment_are_exported():
+    cfg = sf.BodyEnvConfig()
+    cfg.units = [("rifleman", 30)]
+    cfg.one_side = True
+    cfg.tasks.p_move_to = 1.0
+    cfg.set_reward("move_to", "time", 0.005)
+    assert cfg.reward("move_to", "time") == pytest.approx(0.005) and cfg.rewards()["survive"]["kill"] == 0.0
+    env = sf.BodyEnv(cfg, seed=2)
+    o = env.obs
+    alive = np.array(o["agent"]).astype(bool)
+    assert alive[0].sum() == 30 and alive[1].sum() == 0          # one side only
+    task = np.array(o["task"])[alive]
+    verbs = sf.task_verbs()
+    assert (task[:, 0] == verbs.index("move_to")).mean() > 0.9
+    geo = np.array(o["task_geodesic"])[alive]
+    assert (geo[task[:, 0] == 1] > 10).all()
+    emb = np.array(o["embodiment"])[alive]
+    names = sf.body_embodiment_feature_names()
+    assert np.allclose(emb[:, names.index("speed")], emb[0, names.index("speed")]) and emb[0, names.index("sight")] > 20
+    S = env.layout["slots"]
+    env.step(np.zeros((2, S, 5), np.float32), np.zeros((2, S, 3), np.int32))
+    r = np.array(env.reward)[alive]
+    assert np.allclose(r[task[:, 0] == 1], -0.005)               # standing still in MOVE_TO: only the time cost
+    with pytest.raises(ValueError):
+        cfg.set_reward("move_to", "nope", 1.0)

@@ -53,19 +53,25 @@ cmake --build build && ./build/tests/sf_tests | tail -1 && PYTHONPATH=python .ve
 .venv/bin/python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name())"
 ./build/tests/sf_bench --body                                  # body env throughput (M1: 138 steps/s at 200 v 200)
 
-# 4. M3 ego-centric RL (docs/01_milestones/03_EMBODIED_AGENTS.md E4); --device auto picks cuda.
-#    Same settings as runs/ego4 on the Mac (aim + hit shaping, privileged critic), longer.
+# 4. M3 RL, phase P1a (docs/01_milestones/03_EMBODIED_AGENTS.md §6, ADR 0015): every agent gets a MOVE_TO,
+#    no enemies, random maps; fusion policy (task + embodiment + body + perception), privileged critic.
+#    --device auto picks cuda.
 mkdir -p runs
-PYTHONPATH=python nohup .venv/bin/python -m swarmfront_rl.ego.train --iters 1000 --per-side 200 --max-ticks 1200 \
-    --random-map --w-aim 0.1 --w-hit 0.3 --critic priv --run runs/ego_gpu1 > runs/ego_gpu1.log 2>&1 &
-tail -f runs/ego_gpu1.log                                      # one line per iteration, one per finished episode
+PYTHONPATH=python nohup .venv/bin/python -m swarmfront_rl.ego.train --iters 500 --per-side 200 --max-ticks 1200 \
+    --random-map --one-side --p-move-to 1 --run runs/nav_gpu1 > runs/nav_gpu1.log 2>&1 &
+tail -f runs/nav_gpu1.log                                      # one line per iteration, one per finished episode
 
 # 5. back on the Mac: fetch the results
 rsync -a user@gpu-box:~/empire_earth/runs/ ./runs/
 ```
-`--steps` (rollout length, default 32) and `--minibatch-rows` (default 96) can grow with GPU memory (the privileged
-critic adds ~0.35 GB per minibatch of 96 rows × 32 steps). `--critic own` trains the earlier critic (GRU state
-only). Outputs go to `--run`: `metrics.jsonl`, `ckpt_XXXX.pt`, `latest.pt`. After a code update, re-run step 1, then
+- Task and reward flags:
+  - `--p-move-to`: share of agents given a MOVE_TO; the rest SURVIVE;
+  - `--goal-min` / `--goal-max`: MOVE_TO goal distance (m);
+  - `--reward VERB.TERM=VALUE`: override one reward weight.
+- `--steps` is the rollout length and also the BPTT length (default 128 control steps = 12.8 s).
+- `--minibatch-rows` (default 96): the privileged critic adds ~0.35 GB per minibatch of 96 rows × 32 steps. Lower it
+  on the Mac at 128 steps.
+- `--arch ego` / `--critic own`: the E4 policy and the earlier critic (GRU state only). Outputs go to `--run`: `metrics.jsonl`, `ckpt_XXXX.pt`, `latest.pt`. After a code update, re-run step 1, then
 `cmake --build build` and the tests on the GPU machine.
 
 ## Run

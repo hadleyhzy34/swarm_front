@@ -24,6 +24,27 @@ using namespace sf;
 
 namespace {
 
+// Per-task reward terms by name (BodyEnvConfig::task_reward, ADR 0015 §3).
+float TaskReward::* reward_term(const std::string& name) {
+    static const std::pair<const char*, float TaskReward::*> terms[] = {
+        {"alive", &TaskReward::alive}, {"death", &TaskReward::death}, {"friendly", &TaskReward::friendly},
+        {"kill", &TaskReward::kill}, {"hit", &TaskReward::hit}, {"progress", &TaskReward::progress},
+        {"arrive", &TaskReward::arrive}, {"time", &TaskReward::time}, {"outside", &TaskReward::outside}};
+    for (const auto& [n, p] : terms)
+        if (name == n) return p;
+    throw std::invalid_argument("unknown reward term: " + name);
+}
+
+int verb_of(const std::string& name) {
+    const int v = task_verb_from_name(name);
+    if (v < 0) throw std::invalid_argument("unknown task verb: " + name);
+    return v;
+}
+
+std::vector<std::string> reward_term_names() {
+    return {"alive", "death", "friendly", "kill", "hit", "progress", "arrive", "time", "outside"};
+}
+
 template <typename T>
 struct Field {
     std::vector<T> data;
@@ -191,6 +212,7 @@ void def_spawn(nb::class_<C>& c) {
     SF_SPAWN_FIELD(spawn_extent);
     SF_SPAWN_FIELD(spawn_margin);
     SF_SPAWN_FIELD(spawn_jitter);
+    SF_SPAWN_FIELD(one_side);
     SF_SPAWN_FIELD(start_distance);
     SF_SPAWN_FIELD(spacing);
     SF_SPAWN_FIELD(block_columns);
@@ -238,6 +260,9 @@ public:
         d["known"] = view(env_.known(), {T, S}, self);
         d["sight"] = view(env_.sight(), {T, S, K}, self);
         d["sight_count"] = view(env_.sight_count(), {T, S}, self);
+        d["task"] = view(env_.task(), {T, S, (size_t)kTkCount}, self);
+        d["task_geodesic"] = view(env_.task_geodesic(), {T, S}, self);  // privileged: reward / critic only
+        d["embodiment"] = view(env_.embodiment(), {T, S, (size_t)kEmCount}, self);
         return d;
     }
     nb::dict outcome(nb::handle self) {
@@ -249,6 +274,8 @@ public:
         d["hits"] = view(env_.hits(), {T, S}, self);
         d["steps_alive"] = view(env_.steps_alive(), {T, S}, self);
         d["died"] = view(env_.died(), {T, S}, self);
+        d["tasks_done"] = view(env_.tasks_done(), {T, S}, self);
+        d["first_verb"] = view(env_.first_verb(), {T, S}, self);
         return d;
     }
     nb::object static_layers(nb::handle self) {
@@ -275,6 +302,9 @@ public:
         d["unit_types"] = unit_type_count();
         d["max_aim_yaw"] = kMaxAimYaw;
         d["max_aim_pitch"] = kMaxAimPitch;
+        d["task_f"] = static_cast<int>(kTkCount);
+        d["embodiment_f"] = static_cast<int>(kEmCount);
+        d["task_verbs"] = static_cast<int>(kTaskCount);
         return d;
     }
     BodyEnv& env() { return env_; }
@@ -347,13 +377,32 @@ NB_MODULE(_swarmfront, m) {
         .def_rw("control_ticks", &BodyEnvConfig::control_ticks)
         .def_rw("sight_k", &BodyEnvConfig::sight_k)
         .def_rw("random_map", &BodyEnvConfig::random_map)
-        .def_rw("w_hit", &BodyEnvConfig::w_hit)
         .def_rw("aim_rate", &BodyEnvConfig::aim_rate)
         .def_rw("deadzone", &BodyEnvConfig::deadzone)
-        .def_rw("w_kill", &BodyEnvConfig::w_kill)
-        .def_rw("w_friendly_kill", &BodyEnvConfig::w_friendly_kill)
-        .def_rw("w_death", &BodyEnvConfig::w_death)
-        .def_rw("w_alive", &BodyEnvConfig::w_alive);
+        .def_rw("tasks", &BodyEnvConfig::tasks)
+        // Per-task reward weights (magnitudes; signs are fixed by the term), e.g. set_reward("move_to", "time", 0.002)
+        .def("set_reward", [](BodyEnvConfig& c, const std::string& verb, const std::string& term, float v) {
+                 c.task_reward[static_cast<size_t>(verb_of(verb))].*reward_term(term) = v;
+             }, "verb"_a, "term"_a, "value"_a)
+        .def("reward", [](const BodyEnvConfig& c, const std::string& verb, const std::string& term) {
+                 return c.task_reward[static_cast<size_t>(verb_of(verb))].*reward_term(term);
+             }, "verb"_a, "term"_a)
+        .def("rewards", [](const BodyEnvConfig& c) {
+                 nb::dict d;
+                 for (int v = 0; v < kTaskCount; ++v) {
+                     nb::dict row;
+                     for (const std::string& t : reward_term_names()) row[t.c_str()] = c.task_reward[static_cast<size_t>(v)].*reward_term(t);
+                     d[task_verb_name(v)] = row;
+                 }
+                 return d;
+             });
+    nb::class_<TaskGenConfig>(m, "TaskGenConfig")
+        .def(nb::init<>())
+        .def_rw("p_move_to", &TaskGenConfig::p_move_to)
+        .def_rw("goal_min", &TaskGenConfig::goal_min)
+        .def_rw("goal_max", &TaskGenConfig::goal_max)
+        .def_rw("move_tolerance", &TaskGenConfig::move_tolerance)
+        .def_rw("survive_radius", &TaskGenConfig::survive_radius);
 
     nb::class_<PyBodyEnv>(m, "BodyEnv")
         .def(nb::init<BodyEnvConfig, uint32_t>(), "config"_a = BodyEnvConfig{}, "seed"_a = 0)
@@ -369,8 +418,21 @@ NB_MODULE(_swarmfront, m) {
         .def_prop_ro("layout", &PyBodyEnv::layout)
         .def_prop_ro("episode_over", [](const PyBodyEnv& e) { return e.env().episode_over(); })
         .def_prop_ro("spawn_spacing", [](const PyBodyEnv& e) { return e.env().spawn_spacing(); })
-        .def("state_hash", [](const PyBodyEnv& e) { return e.env().world().state_hash(); });
+        .def("state_hash", [](const PyBodyEnv& e) { return e.env().world().state_hash(); })
+        // Give one agent a task: verb "survive" (anchor = area centre, radius = area radius) or "move_to"
+        // (anchor = goal, radius = arrival tolerance). False if not an agent, or the goal can't be reached on foot.
+        .def("set_task", [](PyBodyEnv& e, int team, int slot, const std::string& verb, float x, float y, float radius) {
+                 return e.env().set_task(team, slot, verb_of(verb), Vec2{x, y}, radius);
+             }, "team"_a, "slot"_a, "verb"_a, "x"_a, "y"_a, "radius"_a);
     m.def("proprio_feature_names", &BodyEnv::proprio_names);
+    m.def("body_task_feature_names", &BodyEnv::task_names);
+    m.def("body_embodiment_feature_names", &BodyEnv::embodiment_names);
+    m.def("task_verbs", [] {
+        std::vector<std::string> v;
+        for (int i = 0; i < kTaskCount; ++i) v.push_back(task_verb_name(i));
+        return v;
+    });
+    m.def("reward_terms", &reward_term_names);
     m.def("body_entity_feature_names", &BodyEnv::entity_names);
     m.def("body_static_layer_names", &BodyEnv::static_names);
 

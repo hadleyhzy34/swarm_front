@@ -96,7 +96,9 @@ float spawn_uniform(World& w, const SpawnSpec& spec, uint32_t seed, std::vector<
         const int first = (kept[p].i + kept[p].j) & 1;
         for (int k = 0; k < 2; ++k) {
             const Vec2 q = kept[p + static_cast<size_t>(k)].p + Vec2{rng.range(-jit, jit), rng.range(-jit, jit)};
-            spawn_unit(w, rec, key, k == 0 ? first : 1 - first, q, rng.range(-kPi, kPi));
+            const int team = k == 0 ? first : 1 - first;
+            const float heading = rng.range(-kPi, kPi);
+            if (!spec.one_side || team == 0) spawn_unit(w, rec, key, team, q, heading);
         }
     }
     return d;

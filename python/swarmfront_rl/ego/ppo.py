@@ -12,9 +12,15 @@ from dataclasses import dataclass, field
 import torch
 
 from .obs import MAP_C, UNIT_C, CRITIC_GEO, CropGeometry, critic_maps, crop_maps
-from .policy import EgoPolicy, free_masks
+from .policy import ActorCritic, free_masks
 
 OB_KEYS = ("self", "ent", "ent_type", "ent_mask", "pose")
+TASK_KEYS = ("task_verb", "task", "embod", "self_rel", "type")   # task / embodiment streams (FusionPolicy, ADR 0015)
+
+
+def ob_keys(ob: dict) -> tuple:
+    """The observation entries a rollout stores: the perception and body ones, plus task and embodiment if built."""
+    return OB_KEYS + tuple(k for k in TASK_KEYS if k in ob)
 
 
 @dataclass
@@ -35,7 +41,7 @@ class PPOConfig:
 class Rollout:
     h0: torch.Tensor                                   # [R, H] GRU state before step 0 (after resets)
     statics: list = field(default_factory=list)        # map tensors used in this rollout
-    ob: dict = field(default_factory=lambda: {k: [] for k in OB_KEYS})
+    ob: dict = field(default_factory=dict)              # key -> [T] tensors (ob_keys of the first step)
     static_id: list = field(default_factory=list)      # [T] index into statics
     valid: list = field(default_factory=list)          # [T][R] bool: row is a live agent at step t
     cont: list = field(default_factory=list)
@@ -46,8 +52,8 @@ class Rollout:
     done: list = field(default_factory=list)
 
     def add(self, ob: dict, static_id: int, cont, disc, logp, value, reward, done) -> None:
-        for k in OB_KEYS:
-            self.ob[k].append(ob[k])
+        for k in ob_keys(ob):
+            self.ob.setdefault(k, []).append(ob[k])
         self.static_id.append(static_id)
         self.valid.append(ob["agent"])
         self.cont.append(cont)
@@ -86,12 +92,12 @@ def keep_mask(valid: torch.Tensor, done: torch.Tensor) -> torch.Tensor:
     return keep
 
 
-def evaluate_rows(policy: EgoPolicy, d: dict, rows: torch.Tensor, h0: torch.Tensor, statics: list,
+def evaluate_rows(policy: ActorCritic, d: dict, rows: torch.Tensor, h0: torch.Tensor, statics: list,
                   world_wh, geo: CropGeometry):
     """Replay T steps for `rows`. Returns per [T, n] tensors: logp, value, entropy (cont, disc)."""
     T = d["valid"].shape[0]
     n = rows.numel()
-    ob = {k: d[k][:, rows].reshape(T * n, *d[k].shape[2:]) for k in OB_KEYS}
+    ob = {k: d[k][:, rows].reshape(T * n, *d[k].shape[2:]) for k in OB_KEYS + TASK_KEYS if k in d}
     crops = torch.empty(T * n, MAP_C, geo.rows, geo.cols, device=rows.device)
     sid = torch.tensor(d["static_id"], device=rows.device).repeat_interleave(n)
     for i, st in enumerate(statics):
@@ -124,7 +130,7 @@ def evaluate_rows(policy: EgoPolicy, d: dict, rows: torch.Tensor, h0: torch.Tens
     return lp.reshape(shape), v.reshape(shape), ent_c.reshape(shape), ent_d.reshape(shape)
 
 
-def ppo_update(policy: EgoPolicy, opt, ro: Rollout, last_value: torch.Tensor, cfg: PPOConfig, world_wh,
+def ppo_update(policy: ActorCritic, opt, ro: Rollout, last_value: torch.Tensor, cfg: PPOConfig, world_wh,
                geo: CropGeometry) -> dict:
     d = ro.stacked()
     d["static_id"] = ro.static_id

@@ -964,7 +964,7 @@ TEST(body_env_agents_hold_fire_without_a_trigger) {
         const BodyStepInfo info = env.step(a.cont.data(), a.disc.data());
         shots += info.shots[0] + info.shots[1];
         for (int i = 0; i < kTeams * S; ++i)
-            if (env.agent()[i]) only_alive_bonus = only_alive_bonus && env.reward()[i] == cfg.w_alive;
+            if (env.agent()[i]) only_alive_bonus = only_alive_bonus && env.reward()[i] == cfg.task_reward[kTaskSurvive].alive;
     }
     CHECK(shots == 0 && only_alive_bonus);
     bool still = true;
@@ -1029,6 +1029,9 @@ TEST(body_env_rewards_each_agent_for_its_own_shots) {
     BodyEnvConfig cfg;
     cfg.units = {{"rifleman", 80}};
     cfg.spawn_extent = 0.5f;  // dense: contact everywhere
+    TaskReward& rw = cfg.task_reward[kTaskSurvive];  // every agent SURVIVEs; count kills here to test the credit
+    rw.kill = 1.0f;
+    rw.outside = 0.0f;
     BodyEnv env(cfg);
     const int S = env.slots();
     BodyActions a(S);
@@ -1056,7 +1059,7 @@ TEST(body_env_rewards_each_agent_for_its_own_shots) {
     std::printf("    body env 80 v 80, aim-at-first-seen driver: %d shots, %d hits, %d kills, %d friendly kills\n", shots, hits, kills, fk);
     CHECK(shots > 100 && kills > 10);
     CHECK(ck == kills && cf == fk && cd == deaths && cs == shots && ch == hits);
-    const double want = cfg.w_kill * kills - cfg.w_friendly_kill * fk - cfg.w_death * deaths + cfg.w_alive * static_cast<double>(ca);
+    const double want = rw.kill * kills - rw.friendly * fk - rw.death * deaths + rw.alive * static_cast<double>(ca);
     CHECK(std::fabs(reward_sum - want) < 1e-3);
 }
 
@@ -1117,6 +1120,164 @@ TEST(body_env_exports_map_layers_and_sight) {
             }
         }
     CHECK(ok && listed > 200);
+}
+
+
+namespace {
+// First agent of side 0 with `clear` metres of open, cover-free ground straight ahead; -1 if none.
+int agent_with_open_ground_ahead(BodyEnv& env, float clear) {
+    const World& w = env.world();
+    const int S = env.slots();
+    for (int s = 0; s < S; ++s) {
+        if (!env.agent()[s]) continue;
+        const Vec2 p = w.pos(static_cast<size_t>(s)), f = dir_from_angle(w.heading[static_cast<size_t>(s)]);
+        bool ok = true;
+        for (float t = 0.0f; t <= clear && ok; t += 0.5f) {
+            const Vec2 q = p + f * t;
+            ok = w.map().passable_at(q, MoveClass::Foot) && w.map().terrain_at(q) != Terrain::Forest && !w.cover_blocks(q, 1.5f);
+        }
+        if (ok) return s;
+    }
+    return -1;
+}
+
+void drive_forward(BodyActions& a, int i) {
+    a.cont[static_cast<size_t>(i) * kContCount + kContMoveFwd] = 1.0f;
+    a.disc[static_cast<size_t>(i) * kDiscCount + kDiscSpeed] = static_cast<int32_t>(SpeedMode::Run);
+}
+}  // namespace
+
+TEST(body_env_walls_and_hedges_block_soldiers) {
+    for (const uint8_t kind : {static_cast<uint8_t>(Prop::Wall), static_cast<uint8_t>(Prop::Hedge)}) {
+        BodyEnvConfig cfg;
+        cfg.units = {{"rifleman", 20}};
+        BodyEnv env(cfg);
+        const int s = agent_with_open_ground_ahead(env, 14.0f);
+        CHECK(s >= 0);
+        if (s < 0) return;
+        World& w = env.world();
+        const Vec2 p0 = w.pos(static_cast<size_t>(s)), f = dir_from_angle(w.heading[static_cast<size_t>(s)]);
+        Prop pr{kind, 0, 0, 8.0f, 0.5f, 1.2f, w.heading[static_cast<size_t>(s)] + 0.5f * kPi};  // across the way, 5 m ahead
+        pr.x = p0.x + f.x * 5.0f;
+        pr.y = p0.y + f.y * 5.0f;
+        w.add_cover(pr);
+        BodyActions a(env.slots());
+        for (int i = 0; i < kTeams * env.slots(); ++i) a.disc[static_cast<size_t>(i) * kDiscCount + kDiscStance] = kStanceKeep;
+        drive_forward(a, s);
+        for (int k = 0; k < 40; ++k) env.step(a.cont.data(), a.disc.data());  // 4 s at run: ~13 m without the wall
+        const float ahead = (w.pos(static_cast<size_t>(s)) - p0).dot(f);
+        const float stop = 5.0f - 0.25f - unit_def(static_cast<UnitType>(w.type_of[static_cast<size_t>(s)])).radius;
+        std::printf("    %s across the way at 5 m: stopped %.2f m ahead (body edge at %.2f)\n",
+                    kind == Prop::Wall ? "wall" : "hedge", ahead, stop);
+        CHECK(ahead > stop - 0.6f && ahead <= stop + 0.01f);
+    }
+}
+
+TEST(body_env_move_to_goals_are_reachable_and_idle_only_costs_time) {
+    BodyEnvConfig cfg;
+    cfg.units = {{"rifleman", 40}};
+    cfg.tasks.p_move_to = 1.0f;
+    BodyEnv env(cfg);
+    const int S = env.slots();
+    const World& w = env.world();
+    int agents = 0, moving = 0;
+    bool ok = true;
+    for (int t = 0; t < kTeams; ++t)
+        for (int s = 0; s < S; ++s) {
+            const size_t i = static_cast<size_t>(t * S + s);
+            if (!env.agent()[i]) continue;
+            ++agents;
+            const AgentTask& tk = env.task_of(t, s);
+            if (tk.verb != kTaskMoveTo) continue;
+            ++moving;
+            const float straight = (tk.anchor - w.pos(static_cast<size_t>(s))).length();
+            ok = ok && straight <= cfg.tasks.goal_max + 0.01f && env.task_geodesic()[i] >= straight - 1.5f &&
+                 env.task()[i * kTkCount + kTkVerb] == static_cast<float>(kTaskMoveTo);
+        }
+    std::printf("    %d of %d agents got a reachable MOVE_TO\n", moving, agents);
+    CHECK(ok && moving >= agents * 9 / 10);
+    BodyActions a(S);
+    for (int i = 0; i < kTeams * S; ++i) a.disc[static_cast<size_t>(i) * kDiscCount + kDiscStance] = kStanceKeep;
+    bool idle = true;
+    for (int k = 0; k < 5; ++k) {
+        env.step(a.cont.data(), a.disc.data());
+        for (int t = 0; t < kTeams; ++t)
+            for (int s = 0; s < S; ++s) {
+                const size_t i = static_cast<size_t>(t * S + s);
+                if (env.agent()[i] && env.task_of(t, s).verb == kTaskMoveTo)
+                    idle = idle && env.reward()[i] == -cfg.task_reward[kTaskMoveTo].time;
+            }
+    }
+    CHECK(idle);  // standing still: no progress, only the time cost (no survival bonus in MOVE_TO)
+}
+
+TEST(body_env_move_to_arrives_and_hands_over_to_survive) {
+    BodyEnvConfig cfg;
+    cfg.units = {{"rifleman", 20}};
+    BodyEnv env(cfg);
+    const int s = agent_with_open_ground_ahead(env, 14.0f);
+    CHECK(s >= 0);
+    if (s < 0) return;
+    const World& w = env.world();
+    const Vec2 p0 = w.pos(static_cast<size_t>(s)), f = dir_from_angle(w.heading[static_cast<size_t>(s)]);
+    CHECK(env.set_task(0, s, kTaskMoveTo, p0 + f * 10.0f, 3.0f));
+    const float d0 = env.task_of(0, s).d0;
+    CHECK(d0 > 9.0f && d0 < 11.5f);
+    BodyActions a(env.slots());
+    for (int i = 0; i < kTeams * env.slots(); ++i) a.disc[static_cast<size_t>(i) * kDiscCount + kDiscStance] = kStanceKeep;
+    drive_forward(a, s);
+    double sum = 0.0;
+    int n = 0;
+    for (; n < 60 && env.task_of(0, s).verb == kTaskMoveTo; ++n) {
+        env.step(a.cont.data(), a.disc.data());
+        sum += env.reward()[s];
+    }
+    const TaskReward& rw = cfg.task_reward[kTaskMoveTo];
+    const double progress = sum - rw.arrive + rw.time * n;  // what the progress term paid
+    std::printf("    MOVE_TO 10 m: arrived after %d steps, progress paid %.3f (d0 %.2f m)\n", n, progress, d0);
+    CHECK(env.task_of(0, s).verb == kTaskSurvive && env.tasks_done()[s] == 1);
+    CHECK(progress > 0.6 && progress <= 1.0);
+    CHECK((env.task_of(0, s).anchor - (p0 + f * 10.0f)).length() < 1e-4f);  // SURVIVE where it was sent
+}
+
+TEST(body_env_geodesic_goes_around_walls) {
+    BodyEnvConfig cfg;
+    cfg.units = {{"rifleman", 20}};
+    BodyEnv env(cfg);
+    const int s = agent_with_open_ground_ahead(env, 14.0f);
+    CHECK(s >= 0);
+    if (s < 0) return;
+    World& w = env.world();
+    const Vec2 p0 = w.pos(static_cast<size_t>(s)), f = dir_from_angle(w.heading[static_cast<size_t>(s)]);
+    const Vec2 goal = p0 + f * 10.0f;
+    CHECK(env.set_task(0, s, kTaskMoveTo, goal, 3.0f));
+    const float open = env.task_of(0, s).d0;
+    Prop pr{Prop::Wall, p0.x + f.x * 5.0f, p0.y + f.y * 5.0f, 24.0f, 0.5f, 1.0f, w.heading[static_cast<size_t>(s)] + 0.5f * kPi};
+    w.add_cover(pr);
+    env.refresh_map();  // the goal handed out before keeps its task; its field is recomputed
+    const float kept = env.task_of(0, s).d_prev;
+    CHECK(env.set_task(0, s, kTaskMoveTo, goal, 3.0f));
+    const float around = env.task_of(0, s).d0;
+    std::printf("    walking distance 10 m ahead: %.1f m open, %.1f m behind a 24 m wall\n", open, around);
+    CHECK(open < 11.5f && around > 22.0f && std::fabs(kept - around) < 1e-3f);
+    CHECK(!env.set_task(0, s, kTaskMoveTo, Vec2{pr.x, pr.y}, 3.0f));  // a goal inside the wall is refused
+}
+
+TEST(body_env_survive_costs_time_outside_the_area) {
+    BodyEnvConfig cfg;
+    cfg.units = {{"rifleman", 10}};
+    BodyEnv env(cfg);
+    int s = -1;
+    for (int k = 0; k < env.slots() && s < 0; ++k)
+        if (env.agent()[k]) s = k;
+    const Vec2 p = env.world().pos(static_cast<size_t>(s));
+    CHECK(env.set_task(0, s, kTaskSurvive, p + Vec2{15.0f, 0.0f}, 10.0f));  // 5 m outside a 10 m area
+    BodyActions a(env.slots());
+    for (int i = 0; i < kTeams * env.slots(); ++i) a.disc[static_cast<size_t>(i) * kDiscCount + kDiscStance] = kStanceKeep;
+    env.step(a.cont.data(), a.disc.data());
+    const TaskReward& rw = cfg.task_reward[kTaskSurvive];
+    CHECK(std::fabs(env.reward()[s] - (rw.alive - rw.outside * 0.5f)) < 1e-6f);
+    CHECK(env.task()[static_cast<size_t>(s) * kTkCount + kTkElapsed] > 0.09f);
 }
 
 // ---------------------------------------------------------------- data files (JSON)

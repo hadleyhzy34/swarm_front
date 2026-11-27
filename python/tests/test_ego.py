@@ -9,6 +9,7 @@ import torch
 import swarmfront as sf
 from swarmfront_rl.ego.obs import (CRITIC_GEO, MAP_C, SELF_F, UNIT_C, CropGeometry, build, critic_maps, crop_maps,
                                    static_tensor, to_torch, unit_maps)
+from swarmfront_rl.ego.fusion import FusionPolicy
 from swarmfront_rl.ego.policy import EgoPolicy, to_env_disc
 from swarmfront_rl.ego.ppo import Rollout, evaluate_rows
 
@@ -71,14 +72,28 @@ def test_keep_stance_maps_to_the_env_keep():
     assert out[:, 2].tolist() == [3, 3, 0, 2] and out[:, 0].tolist() == [1, 0, 0, 0]
 
 
-@pytest.mark.parametrize("critic", ["own", "priv"])
-def test_replaying_a_rollout_reproduces_the_log_probs(env, critic):
+@pytest.fixture(scope="module")
+def task_env():
+    """Half the agents MOVE_TO, half SURVIVE."""
+    sf.load_unit_types(str(ROOT / "game" / "data" / "units"))
+    cfg = sf.BodyEnvConfig()
+    cfg.units = [("german_rifleman_v1", 40)]
+    cfg.spawn_extent = 0.5
+    cfg.tasks.p_move_to = 0.5
+    e = sf.BodyEnv(cfg, seed=4)
+    yield e
+    sf.use_builtin_unit_types()
+
+
+@pytest.mark.parametrize("arch,critic", [("ego", "own"), ("ego", "priv"), ("fusion", "own"), ("fusion", "priv")])
+def test_replaying_a_rollout_reproduces_the_log_probs(task_env, arch, critic):
+    env = task_env
     torch.manual_seed(0)
     env.reset(6)
     L = env.layout
     S, R = L["slots"], 2 * L["slots"]
     g = CropGeometry()
-    pol = EgoPolicy(L["unit_types"], critic=critic)
+    pol = (EgoPolicy if arch == "ego" else FusionPolicy)(L["unit_types"], critic=critic)
     static = static_tensor(env, "cpu")
     h = pol.initial_state(R, "cpu")
     ro = Rollout(h0=h.clone())
@@ -148,3 +163,47 @@ def test_privileged_unit_map_sees_all_round():
     assert m[3][cell(-20, 0)] == 1.0
     alive[2] = False
     assert unit_maps(pose, feats, alive, torch.tensor([0]), g)[0, 1].gt(0).sum() == 1
+
+
+def test_task_anchor_is_projected_into_the_agent_frame(task_env):
+    task_env.reset(3)
+    raw = to_torch(task_env.obs, "cpu")
+    ob = build(raw)
+    a = ob["agent"]
+    verb, tk = ob["task_verb"][a], ob["task"][a]
+    assert set(verb.tolist()) == {0, 1}                                   # survive and move_to both present
+    pose = ob["pose"][a]
+    anchor = raw["task"].reshape(-1, raw["task"].shape[-1])[a][:, 1:3]
+    d = anchor - pose[:, :2]
+    c, s_ = torch.cos(pose[:, 2]), torch.sin(pose[:, 2])
+    assert torch.allclose(tk[:, 0], d[:, 0] * c + d[:, 1] * s_, atol=1e-3)            # ahead
+    assert torch.allclose(tk[:, 1], -d[:, 0] * s_ + d[:, 1] * c, atol=1e-3)           # left
+    assert torch.allclose(tk[verb == 0, 5], torch.ones(int((verb == 0).sum())))     # SURVIVE starts inside its area
+    assert torch.isfinite(ob["embod"]).all() and torch.isfinite(ob["self_rel"]).all()
+    assert (ob["type"][a] > 0).all() and (ob["type"][~a] == 0).all()
+
+
+def test_fusion_streams_meet_only_in_fusion(task_env):
+    """Perception reads only what the agent perceives; the task and the embodiment do change the action."""
+    task_env.reset(3)
+    L = task_env.layout
+    torch.manual_seed(0)
+    pol = FusionPolicy(L["unit_types"])
+    ob = build(to_torch(task_env.obs, "cpu"))
+    static = static_tensor(task_env, "cpu")
+    crops = crop_maps(static, ob["pose"], (L["world_w"], L["world_h"]), CropGeometry())
+    other = dict(ob)
+    other["task"] = ob["task"] + 5.0
+    other["task_verb"] = 1 - ob["task_verb"]
+    other["self"] = ob["self"] * 0.0
+    other["embod"] = ob["embod"] * 2.0
+    with torch.no_grad():
+        p1, _ = pol.perceive(ob, crops)
+        p2, _ = pol.perceive(other, crops)
+        assert torch.equal(p1, p2)
+        for key in ("task", "embod"):
+            changed = dict(ob)
+            changed[key] = other[key]
+            if key == "task":
+                changed["task_verb"] = other["task_verb"]
+            assert not torch.allclose(pol.encode(ob, crops), pol.encode(changed, crops))

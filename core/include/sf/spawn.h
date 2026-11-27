@@ -19,6 +19,7 @@ struct SpawnSpec {
     float spawn_extent = 1.0f;     // share of the map side (centred square) the units are spread over
     float spawn_margin = 6.0f;     // m kept clear along the map edge
     float spawn_jitter = 0.3f;     // random offset per unit, as a share of the grid spacing
+    bool one_side = false;         // Uniform: spawn only side 0 (the same places), e.g. navigation with no enemies
     // Blocks (M2 runs): one block per side, front row start_distance from the map centre on its HQ's side.
     float start_distance = 90.0f;
     float spacing = 4.0f;

@@ -14,9 +14,11 @@
 // the weapon is up (ready_time after running) and no stance change is under way. Otherwise it does nothing.
 // The round flies along the aim plus the sim's dispersion; whatever it reaches first is hit.
 //
-// Rewards are per agent and only about that agent (ADR 0013): + per enemy it killed, - per own-side unit it killed,
-// - when it dies, + per step alive. No team share, no side win. Per-agent outcome counters (kills, friendly kills,
-// shots, hits, steps alive, died) describe each agent's own episode.
+// Tasks (ADR 0015): every agent always has one task. The generator gives each agent a MOVE_TO (share
+// tasks.p_move_to) or SURVIVE where it stands; a MOVE_TO that arrives hands over to SURVIVE at the goal. Rewards are
+// per agent and per task: each verb has its own row of reward weights (TaskReward), and a term counts only where its
+// row lists it (ADR 0015 §3). No team share, no side win (ADR 0013). Per-agent outcome counters (kills, friendly
+// kills, shots, hits, steps alive, died, tasks done) describe each agent's own episode.
 //
 // Outputs (all slot-indexed; S = slots(); side-major where there is a side axis):
 //   agent [2,S]           1 = a live unit of this side in this slot
@@ -26,6 +28,9 @@
 //   known [2,S]           units the side knows of: its own, plus every unit one of its agents sees
 //   sight [2,S,K] / sight_count [2,S]   who each agent sees from eye height (World::units_seen_by), nearest first
 //   static [C,H,W]        G-buffer-like top-down map layers on the 2 m grid (StaticLayer), set at reset
+//   task [2,S,TF]         the agent's task (TaskFeature): verb, world anchor, radius, seconds since issued
+//   task_geodesic [2,S]   privileged: walking distance (m) to a MOVE_TO goal on the 2 m grid, -1 otherwise
+//   embodiment [2,S,EF]   what the agent is (EmbodimentFeature): static descriptor of its unit type
 //   reward [2,S], done [2,S], outcome counters [2,S]
 #include <array>
 #include <cstdint>
@@ -36,6 +41,58 @@
 #include "sf/world.h"
 
 namespace sf {
+
+// ---- Tasks (ADR 0015) ----
+enum TaskVerb : int { kTaskSurvive, kTaskMoveTo, kTaskCount };
+
+// One row of reward weights. Every term is about this agent only; all weights are magnitudes (signs are fixed).
+struct TaskReward {
+    float alive = 0.0f;     // + per step alive
+    float death = 0.0f;     // - once, when it dies
+    float friendly = 0.0f;  // - per own-side unit it killed
+    float kill = 0.0f;      // + per enemy it killed
+    float hit = 0.0f;       // + per round of it that hit an enemy
+    float progress = 0.0f;  // + walking distance gained towards the goal / distance at issue (sums to 1 on arrival)
+    float arrive = 0.0f;    // + once, on arrival
+    float time = 0.0f;      // - per step until the task is done
+    float outside = 0.0f;   // - per step x min(1, (d - r) / r) while farther than r from the anchor
+};
+
+// SURVIVE: alive, death, friendly fire, stay in the area. MOVE_TO: death, friendly fire, progress, arrival, time.
+std::array<TaskReward, kTaskCount> default_task_rewards();
+const char* task_verb_name(int verb);
+int task_verb_from_name(const std::string& name);  // -1 if unknown
+
+struct TaskGenConfig {
+    float p_move_to = 0.0f;        // share of agents given a MOVE_TO at reset; the rest SURVIVE where they stand
+    float goal_min = 20.0f;        // straight-line distance of a MOVE_TO goal (m)
+    float goal_max = 120.0f;
+    float move_tolerance = 3.0f;   // arrived when the walking distance to the goal is below this (m)
+    float survive_radius = 10.0f;  // SURVIVE area around the anchor (m)
+};
+
+struct AgentTask {
+    int verb = kTaskSurvive;
+    Vec2 anchor{};          // world metres: SURVIVE area centre or MOVE_TO goal
+    float radius = 10.0f;   // SURVIVE: area radius; MOVE_TO: arrival tolerance
+    uint64_t issued_tick = 0;
+    int field = -1;         // MOVE_TO: index of the goal's geodesic field
+    float d0 = 0.0f;        // MOVE_TO: walking distance when issued
+    float d_prev = 0.0f;    // MOVE_TO: walking distance after the last step
+};
+
+enum TaskFeature : int { kTkVerb, kTkAnchorX, kTkAnchorY, kTkRadius, kTkElapsed, kTkCount };
+
+// Static descriptor of an agent's unit type (ADR 0015 §4): what the unit is, not the state it is in.
+enum EmbodimentFeature : int {
+    kEmSpeed, kEmTurnRate, kEmSight, kEmRadius, kEmHeight,             // m/s, rad/s, m, m, m
+    kEmRange, kEmReload, kEmDispersion, kEmPenetration, kEmBlast,      // m, s, rad, mm, m
+    kEmReadyTime,                                                      // s to raise the weapon after running
+    kEmCrouch, kEmProne,                                               // 1 = stance available
+    kEmCrouchTime, kEmProneTime,                                       // s to get down into it
+    kEmWeapon0,                                                        // + WeaponClass one-hot (6)
+    kEmCount = kEmWeapon0 + 6
+};
 
 struct BodyEnvConfig : SpawnSpec {
     BodyEnvConfig() { units = {{"rifleman", 200}}; }
@@ -48,12 +105,9 @@ struct BodyEnvConfig : SpawnSpec {
     // below it are exactly zero (rescaled outside), so a noisy policy can still stand still and let its aim settle.
     bool aim_rate = false;
     float deadzone = 0.0f;
-    // Per-agent reward terms (ADR 0013)
-    float w_kill = 1.0f;           // + per enemy this agent killed
-    float w_friendly_kill = 1.0f;  // - per own-side unit this agent killed
-    float w_death = 1.0f;          // - when this agent dies
-    float w_alive = 0.002f;        // + per step alive (to be tuned)
-    float w_hit = 0.0f;            // + per round of this agent that hit an enemy (optional shaping; off by default)
+    TaskGenConfig tasks;
+    // Reward weights per task verb (ADR 0015 §3, initial values to be confirmed before the P1 runs).
+    std::array<TaskReward, kTaskCount> task_reward = default_task_rewards();
 };
 
 enum BodyCont : int { kContMoveFwd, kContMoveLeft, kContTurn, kContAimYaw, kContAimPitch, kContCount };
@@ -126,6 +180,9 @@ public:
     const int32_t* sight() const { return sight_.data(); }
     const int32_t* sight_count() const { return sight_n_.data(); }
     const float* static_layers() const { return static_.data(); }
+    const float* task() const { return task_out_.data(); }
+    const float* task_geodesic() const { return task_geo_.data(); }
+    const float* embodiment() const { return embod_.data(); }
     const float* reward() const { return reward_.data(); }
     const uint8_t* done() const { return done_.data(); }
     // Per-agent outcome counters for the current episode
@@ -135,16 +192,33 @@ public:
     const int32_t* hits() const { return hits_.data(); }
     const int32_t* steps_alive() const { return steps_alive_.data(); }
     const uint8_t* died() const { return died_.data(); }
+    const int32_t* tasks_done() const { return tasks_done_.data(); }
+    const int32_t* first_verb() const { return first_verb_.data(); }  // task verb each agent started with
+
+    // Give an agent a task (players, scenarios, tests). MOVE_TO: radius = arrival tolerance; returns false (and
+    // leaves the task unchanged) if the goal can't be reached on foot. Outputs are refreshed.
+    bool set_task(int team, int slot, int verb, Vec2 anchor, float radius);
+    const AgentTask& task_of(int team, int slot) const { return tasks_[static_cast<size_t>(team) * S_ + slot]; }
+    // Walking distance (m) from p to the goal of geodesic field `field` (bilinear between free cells; inf if none).
+    float geodesic_at(int field, Vec2 p) const;
+    int geodesic_field(Vec2 goal);   // computes (or reuses) the field of the goal's cell; -1 if the cell is blocked
+    // After World::add_cover: rebuild the static layers, the walkable grid and the geodesic cache.
+    void refresh_map();
     int static_w() const { return world_.map().width(); }
     int static_h() const { return world_.map().height(); }
 
     static std::vector<std::string> proprio_names();
     static std::vector<std::string> entity_names();
     static std::vector<std::string> static_names();
+    static std::vector<std::string> task_names();
+    static std::vector<std::string> embodiment_names();
 
 private:
     bool is_agent(size_t s, int team) const;
     void build_static();
+    void build_walkable();
+    void generate_tasks(uint32_t seed);
+    bool assign_move_to(size_t i, size_t slot, Vec2 goal, float tolerance);
     void write_outputs();
     bool check_end() const;
 
@@ -155,8 +229,13 @@ private:
     float spawn_spacing_ = 0.0f;
     std::vector<uint32_t> gen_at_start_, seen_;
     std::vector<uint8_t> agent_, known_, done_, died_, was_agent_;
-    std::vector<float> proprio_, entities_, static_, reward_;
-    std::vector<int32_t> entity_type_, sight_, sight_n_, kills_, fkills_, shots_, hits_, steps_alive_;
+    std::vector<float> proprio_, entities_, static_, reward_, task_out_, task_geo_, embod_;
+    std::vector<int32_t> entity_type_, sight_, sight_n_, kills_, fkills_, shots_, hits_, steps_alive_, tasks_done_,
+        first_verb_;
+    std::vector<AgentTask> tasks_;
+    std::vector<uint8_t> walkable_;                 // [H*W] 1 = a foot soldier can stand in the cell
+    std::vector<std::vector<float>> fields_;        // geodesic fields (walking metres to a goal cell)
+    std::vector<std::pair<int, int>> field_cell_;   // (goal cell, field index), small linear cache
 };
 
 }  // namespace sf

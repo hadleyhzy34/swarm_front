@@ -75,20 +75,15 @@ def conv_encoder(c: int, rows: int, cols: int, d: int) -> nn.Sequential:
     return nn.Sequential(*conv, nn.Linear(flat, d), nn.ReLU())
 
 
-class EgoPolicy(nn.Module):
-    def __init__(self, n_types: int, d: int = 128, hidden: int = 256, crop: CropGeometry = CropGeometry(),
-                 init_std: tuple = INIT_STD, critic: str = "own", critic_geo: CropGeometry = CRITIC_GEO):
-        super().__init__()
+class ActorCritic(nn.Module):
+    """What every body-control policy shares: GRU memory, action heads, value (own or privileged critic), sampling,
+    log-probabilities and entropies. A subclass builds its encoders, calls _init_heads, and implements
+    encode(ob, crops) -> [N, hidden] (the GRU input)."""
+
+    def _init_heads(self, d: int, hidden: int, init_std: tuple, critic: str, critic_geo: CropGeometry) -> None:
         assert critic in ("own", "priv")
         self.hidden = hidden
         self.critic = critic
-        self.type_emb = nn.Embedding(n_types + 1, 16)
-        self.ent = mlp(ENT_F + 16, d, d)
-        self.body = mlp(SELF_F, d, d)
-        self.null = nn.Parameter(torch.zeros(1, 1, d))
-        self.attn = nn.MultiheadAttention(d, 4, batch_first=True)
-        self.cnn = conv_encoder(MAP_C, crop.rows, crop.cols, d)
-        self.fuse = mlp(3 * d, hidden, hidden)
         self.gru = nn.GRUCell(hidden, hidden)
         self.mu = nn.Linear(hidden, N_CONT)
         self.log_std = nn.Parameter(torch.tensor(init_std, dtype=torch.float32).log())
@@ -109,23 +104,8 @@ class EgoPolicy(nn.Module):
                     self.logits.bias[off:off + n] = torch.tensor(INIT_BIAS[i])
                 off += n
 
-    # The encoder has two parts so that perception can later be swapped (a student trained to reproduce the
-    # perception latent from another input, with the rest of the policy frozen; M3 E6):
-    #   body(self) -> b                         proprioception (later also the task / instruction)
-    #   perceive(ob, crops, b) -> z_percept     what the agent perceives: seen units + map crop
-    #   fuse([b, z_percept]) -> GRU -> heads
-    def perceive(self, ob: dict, crops: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        """Seen-unit tokens (attention queried by the body embedding b) + map crop -> [N, 2d]."""
-        e = self.ent(torch.cat([ob["ent"], self.type_emb(ob["ent_type"])], -1))      # [N, K, d]
-        keys = torch.cat([self.null.expand(e.shape[0], 1, -1), e], 1)
-        pad = torch.cat([torch.zeros_like(ob["ent_mask"][:, :1]), ~ob["ent_mask"]], 1)
-        seen, _ = self.attn(b[:, None], keys, keys, key_padding_mask=pad, need_weights=False)
-        return torch.cat([seen[:, 0], self.cnn(crops)], -1)
-
     def encode(self, ob: dict, crops: torch.Tensor) -> torch.Tensor:
-        """ob: rows of build() (self, ent, ent_type, ent_mask), crops [N, MAP_C, k, k] -> [N, hidden]."""
-        b = self.body(ob["self"])                                                   # [N, d]
-        return self.fuse(torch.cat([b, self.perceive(ob, crops, b)], -1))
+        raise NotImplementedError
 
     def heads(self, h: torch.Tensor, priv: torch.Tensor | None = None):
         """Actor heads and the value. priv: critic_maps rows (needed by the "priv" critic, ignored by "own")."""
@@ -181,6 +161,40 @@ class EgoPolicy(nn.Module):
 
     def initial_state(self, n: int, device) -> torch.Tensor:
         return torch.zeros(n, self.hidden, device=device)
+
+
+class EgoPolicy(ActorCritic):
+    """The E3/E4 policy (runs ego1-ego4): body embedding + perception, MLP fusion. No task or embodiment input."""
+
+    def __init__(self, n_types: int, d: int = 128, hidden: int = 256, crop: CropGeometry = CropGeometry(),
+                 init_std: tuple = INIT_STD, critic: str = "own", critic_geo: CropGeometry = CRITIC_GEO):
+        super().__init__()
+        self.type_emb = nn.Embedding(n_types + 1, 16)
+        self.ent = mlp(ENT_F + 16, d, d)
+        self.body = mlp(SELF_F, d, d)
+        self.null = nn.Parameter(torch.zeros(1, 1, d))
+        self.attn = nn.MultiheadAttention(d, 4, batch_first=True)
+        self.cnn = conv_encoder(MAP_C, crop.rows, crop.cols, d)
+        self.fuse = mlp(3 * d, hidden, hidden)
+        self._init_heads(d, hidden, init_std, critic, critic_geo)
+
+    # The encoder has two parts so that perception can later be swapped (a student trained to reproduce the
+    # perception latent from another input, with the rest of the policy frozen; M3 E6):
+    #   body(self) -> b                         proprioception
+    #   perceive(ob, crops, b) -> z_percept     what the agent perceives: seen units + map crop
+    #   fuse([b, z_percept]) -> GRU -> heads
+    def perceive(self, ob: dict, crops: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        """Seen-unit tokens (attention queried by the body embedding b) + map crop -> [N, 2d]."""
+        e = self.ent(torch.cat([ob["ent"], self.type_emb(ob["ent_type"])], -1))      # [N, K, d]
+        keys = torch.cat([self.null.expand(e.shape[0], 1, -1), e], 1)
+        pad = torch.cat([torch.zeros_like(ob["ent_mask"][:, :1]), ~ob["ent_mask"]], 1)
+        seen, _ = self.attn(b[:, None], keys, keys, key_padding_mask=pad, need_weights=False)
+        return torch.cat([seen[:, 0], self.cnn(crops)], -1)
+
+    def encode(self, ob: dict, crops: torch.Tensor) -> torch.Tensor:
+        """ob: rows of build() (self, ent, ent_type, ent_mask), crops [N, MAP_C, k, k] -> [N, hidden]."""
+        b = self.body(ob["self"])                                                   # [N, d]
+        return self.fuse(torch.cat([b, self.perceive(ob, crops, b)], -1))
 
 
 def to_env_disc(disc: torch.Tensor, self_feats: torch.Tensor | None = None) -> torch.Tensor:

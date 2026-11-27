@@ -245,6 +245,9 @@ public:
     const std::vector<Wreck>& wrecks() const { return wrecks_; }
     // Scenarios and tests: add a wall / hedge / building prop after new_game() (it joins the ray index).
     void add_cover(const Prop& p);
+    // Low cover blocks bodies too (M3 P0): true if a disc of radius r at p overlaps a wall or hedge footprint.
+    // Applied to controlled infantry only; M2 pathfinding doesn't know about walls yet.
+    bool cover_blocks(Vec2 p, float r) const;
 
     // ---- Global state, structure-of-arrays (indexed by slot) ----
     std::vector<float> x, y, heading, cooldown;

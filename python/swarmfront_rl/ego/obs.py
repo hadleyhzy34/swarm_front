@@ -7,7 +7,10 @@ Every agent observes only what it perceives itself:
 - **map crop:** the static map layers sampled on a grid in the agent's frame (rotated with its heading), masked to its
   field of view like its sight (the 120 deg cone ahead out to the sight range, plus 5 m all round), with heights
   relative to its own ground;
-- **body state:** its proprioceptive features (no absolute position).
+- **body state:** its proprioceptive features (no absolute position), plus speed and cooldown relative to its type's
+  limits;
+- **task** (ADR 0015 §2): its verb and the task anchor projected into its frame every step, with radius and age;
+- **embodiment** (ADR 0015 §4): a static descriptor of its unit type, and the type id (which the trainer may drop).
 
 Rows are agent slots of both sides flattened: row = side * S + slot (R = 2S rows; non-agents are masked).
 Crops are computed from (pose, static map) when the policy runs, so a rollout stores only the pose.
@@ -24,10 +27,16 @@ import swarmfront as sf
 
 PR = {n: i for i, n in enumerate(sf.proprio_feature_names())}
 EN = {n: i for i, n in enumerate(sf.body_entity_feature_names())}
+TK = {n: i for i, n in enumerate(sf.body_task_feature_names())}
+EM = {n: i for i, n in enumerate(sf.body_embodiment_feature_names())}
+VERBS = sf.task_verbs()   # task verb names by id
 
 ENT_F = 16   # seen-unit token features (see seen_unit_features)
 SELF_F = 23  # body-state features (see body_features)
 MAP_C = 13   # crop channels: ground (relative), terrain one-hot x7, building, canopy, wall, hedge, valid
+TASK_F = 6   # task features: anchor ahead, anchor left (m), log distance, radius, age, inside the radius
+EMB_F = 21   # embodiment features (see embodiment_features)
+REL_F = 2    # body state relative to the type's limits: speed / max speed, cooldown / reload
 
 
 @dataclass
@@ -68,8 +77,10 @@ UNIT_C = 4   # privileged unit channels: friends, enemies, enemies whose weapon 
 def to_torch(obs_np: dict, device) -> dict:
     """Copy BodyEnv.obs views into tensors on `device`."""
     out = {}
-    for k in ("agent", "proprio", "entities", "entity_type", "sight", "sight_count"):
-        out[k] = torch.from_numpy(np.array(obs_np[k])).to(device)
+    for k in ("agent", "proprio", "entities", "entity_type", "sight", "sight_count", "task", "task_geodesic",
+              "embodiment"):
+        if k in obs_np:
+            out[k] = torch.from_numpy(np.array(obs_np[k])).to(device)
     out["agent"] = out["agent"].bool()
     return out
 
@@ -121,6 +132,42 @@ def seen_unit_features(pose: torch.Tensor, side: torch.Tensor, ent: torch.Tensor
     return torch.stack(cols, -1)
 
 
+def task_features(pose: torch.Tensor, task: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """pose [R, 4], raw task rows [R, kTkCount] -> verb [R] (long), features [R, TASK_F] in the agent frame.
+
+    The env keeps task anchors in world metres; here they are re-expressed in the agent's frame (x ahead, y left) at
+    every step, so a goal turns and comes closer as the agent moves. Ahead/left stay in metres: the policy encodes
+    them with Fourier features."""
+    x, y, h = pose[:, 0], pose[:, 1], pose[:, 2]
+    dx, dy = task[:, TK["anchor_x"]] - x, task[:, TK["anchor_y"]] - y
+    c, s = torch.cos(h), torch.sin(h)
+    u, v = dx * c + dy * s, -dx * s + dy * c
+    dist = torch.sqrt(dx * dx + dy * dy + 1e-6)
+    r = task[:, TK["radius"]]
+    cols = [u, v, torch.log1p(dist) / 5.0, r / 10.0, (task[:, TK["elapsed"]] / 60.0).clamp(max=2.0), (dist <= r).float()]
+    return task[:, TK["verb"]].round().long().clamp(min=0), torch.stack(cols, -1)
+
+
+def embodiment_features(e: torch.Tensor) -> torch.Tensor:
+    """Raw embodiment rows [R, EMB_F] -> normalised descriptor (log scale for ranges, times and penetration)."""
+    cols = [
+        e[:, EM["speed"]] / 5.0, e[:, EM["turn_rate"]] / 10.0, torch.log1p(e[:, EM["sight"]] / 40.0),
+        e[:, EM["radius"]] / 0.5, e[:, EM["height"]] / 2.0, torch.log1p(e[:, EM["range"]] / 40.0),
+        torch.log1p(e[:, EM["reload"]]), e[:, EM["dispersion"]] / 0.05, torch.log1p(e[:, EM["penetration"]] / 10.0),
+        e[:, EM["blast"]] / 2.0, e[:, EM["ready_time"]], e[:, EM["crouch"]], e[:, EM["prone"]],
+        e[:, EM["crouch_time"]] / 2.0, e[:, EM["prone_time"]] / 2.0,
+    ]
+    return torch.cat([torch.stack(cols, -1), e[:, EM["weapon_small_arms"]:EM["weapon_small_arms"] + 6]], -1)
+
+
+def relative_body(proprio: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
+    """[R, REL_F]: speed / the type's max speed, cooldown / its reload (so body state reads the same across types)."""
+    speed = torch.sqrt(proprio[:, PR["vel_fwd"]] ** 2 + proprio[:, PR["vel_left"]] ** 2)
+    frac_v = speed / e[:, EM["speed"]].clamp(min=0.1)
+    frac_c = (proprio[:, PR["cooldown"]] / e[:, EM["reload"]].clamp(min=0.05)).clamp(0.0, 1.0)
+    return torch.stack([frac_v.clamp(max=2.0), frac_c], -1)
+
+
 def build(obs: dict) -> dict:
     """Torch BodyEnv obs (see to_torch) -> per-row ego observation (no crops; see crop_maps)."""
     T, S, _ = obs["proprio"].shape
@@ -134,8 +181,16 @@ def build(obs: dict) -> dict:
     pose = pose_of(prop)
     feats = seen_unit_features(pose, side, ent) * mask[..., None]
     etype = torch.where(mask, obs["entity_type"][idx].long() + 1, torch.zeros_like(idx))  # 0 = padding
-    return {"self": body_features(prop), "ent": feats, "ent_type": etype, "ent_mask": mask, "pose": pose,
-            "agent": obs["agent"].reshape(R)}
+    out = {"self": body_features(prop), "ent": feats, "ent_type": etype, "ent_mask": mask, "pose": pose,
+           "agent": obs["agent"].reshape(R)}
+    if "task" in obs:
+        out["task_verb"], out["task"] = task_features(pose, obs["task"].reshape(R, -1))
+        emb = obs["embodiment"].reshape(R, -1)
+        out["embod"] = embodiment_features(emb)
+        out["self_rel"] = relative_body(prop, emb)
+        # own unit type id + 1 (0 = unknown: padding, or dropped by the trainer so the descriptor has to carry it)
+        out["type"] = torch.where(out["agent"], obs["entity_type"].repeat(T).long() + 1, torch.zeros_like(out["task_verb"]))
+    return out
 
 
 def static_tensor(env, device) -> torch.Tensor:
