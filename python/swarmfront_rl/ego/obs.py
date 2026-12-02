@@ -183,8 +183,9 @@ def build(obs: dict) -> dict:
     etype = torch.where(mask, obs["entity_type"][idx].long() + 1, torch.zeros_like(idx))  # 0 = padding
     out = {"self": body_features(prop), "ent": feats, "ent_type": etype, "ent_mask": mask, "pose": pose,
            "agent": obs["agent"].reshape(R),
-           # body mode one-hot (walk, run, crawl, stand, crouch, prone): set by the body_arm action set, else 0
-           "mode": prop[:, PR["mode_walk"]:PR["mode_walk"] + 6],
+           # body mode one-hot (walk, run, crawl, stand, crouch, prone, crouch walk): set by the body_arm action set,
+           # else 0; an action set without crouch walk reads the first 6 (ActionSet.mode_onehot)
+           "mode": prop[:, PR["mode_walk"]:PR["mode_crouch_walk"] + 1],
            # aim_command: (an aim commitment under way, the weapon is aimed), else 0
            "arm": prop[:, PR["aiming"]:PR["aiming"] + 2]}
     if "task" in obs:

@@ -279,6 +279,79 @@ def test_body_arm_choices_mask_the_heads_they_switch_off():
     assert torch.allclose(lp, A.log_prob(mu, std, lg, cont, disc, A.masks(ob, disc)))
 
 
+def test_crosshair_turn_and_look_pitch_count_in_every_mode_aim_yaw_never():
+    """crosshair (first-person view): turn and look pitch count whatever the arm choice (aiming included), the aim-yaw
+    head never; the move only in a moving mode; no raising the sights on the move; every step is a decision; the
+    body stream reads the mode and the sights state; replay masks give the sampling log-probability."""
+    from swarmfront_rl.ego.actions import ARM_AIM, MODE_CRAWL, MODE_STAND, MODE_WALK, CrosshairActions
+    A = CrosshairActions()
+    N = 3
+    self_f = torch.zeros(N, SELF_F)
+    self_f[:, 22] = 1.0
+    modes = [MODE_STAND, MODE_WALK, MODE_CRAWL]
+    mode = torch.nn.functional.one_hot(torch.tensor(modes), 6).float()
+    ob = {"self": self_f, "mode": mode, "arm": torch.zeros(N, 2)}
+    arm_logits = torch.tensor([[0.0, 10.0, 5.0]]).expand(N, 3)
+    mu, std = torch.zeros(N, 5), torch.full((N, 5), 0.3)
+    cont, disc, masks = A.sample(mu, std, (arm_logits, mode * 10.0), ob, greedy=True)
+    assert disc[:, 0].tolist() == [ARM_AIM, 2, 2]          # sights only standing still (else trigger)
+    fc, _, _ = masks
+    assert fc[0].tolist() == [0, 0, 1, 0, 1]               # standing, raising the sights: turn and pitch count
+    assert fc[1].tolist() == [1, 1, 1, 0, 1]               # walking, firing: move, turn, pitch
+    assert bool(A.decision(ob, disc).all())
+    assert A.body_extra(ob).shape == (N, 8) and A.n_mode == 8
+    torch.manual_seed(0)
+    lg = (torch.randn(N, 3), torch.randn(N, 6))
+    cont, disc, masks = A.sample(mu, std, lg, ob)
+    assert torch.allclose(A.log_prob(mu, std, lg, cont, disc, masks), A.log_prob(mu, std, lg, cont, disc, A.masks(ob, disc)))
+
+
+def test_crouch_walk_and_run_steer_masks():
+    """User decisions 2026-11-29: crouch walk (7th body option) moves like walk / crawl (move counts, no sights, hip
+    fire allowed); run_steer: move left doesn't count while running (forward only, steered by turning); a 7-wide
+    obs["mode"] is read as 6 by an action set without crouch walk."""
+    from swarmfront_rl.ego.actions import (ARM_AIM, ARM_TRIGGER, MODE_CROUCH_WALK, MODE_RUN, MODE_STAND, MODE_WALK,
+                                           CrosshairActions)
+    A = CrosshairActions(crouch_walk=True, run_steer=True)
+    assert A.disc == (3, 7) and A.n_mode == 9 and len(A.init_bias[1]) == 7
+    N = 4
+    self_f = torch.zeros(N, SELF_F)
+    self_f[:, 22] = 1.0
+    modes = [MODE_CROUCH_WALK, MODE_RUN, MODE_WALK, MODE_STAND]
+    mode = torch.nn.functional.one_hot(torch.tensor(modes), 7).float()
+    ob = {"self": self_f, "mode": mode, "arm": torch.zeros(N, 2)}
+    arm_logits = torch.tensor([[0.0, 10.0, 5.0]]).expand(N, 3)      # prefers aim, then trigger
+    mu, std = torch.zeros(N, 5), torch.full((N, 5), 0.3)
+    _, disc, (fc, _, _) = A.sample(mu, std, (arm_logits, mode * 10.0), ob, greedy=True)
+    assert disc[:, 1].tolist() == modes
+    assert disc[:, 0].tolist() == [ARM_TRIGGER, ARM_TRIGGER, ARM_TRIGGER, ARM_AIM]   # sights only standing still
+    assert fc[0].tolist() == [1, 1, 1, 0, 1]               # crouch walk: move fwd / left, turn, pitch
+    assert fc[1].tolist() == [1, 0, 1, 0, 1]               # run: forward and turn only
+    assert fc[2].tolist() == [1, 1, 1, 0, 1]               # walk: strafing still counts
+    assert A.body_extra(ob).shape == (N, 9)
+    old = CrosshairActions()                               # no crouch walk: the first six of a 7-wide mode
+    assert old.body_extra(ob).shape == (N, 8) and old.disc == (3, 6)
+
+
+def test_init_from_widens_a_six_option_body_choice():
+    """--init-from a 6-option checkpoint into a crouch-walk policy: the old options' logits are unchanged and the new
+    one starts at its initial bias; the body stream ignores the new mode column at first."""
+    from swarmfront_rl.ego.fusion import FusionPolicy
+    from swarmfront_rl.ego.train import widen_body_choice
+    torch.manual_seed(0)
+    old = FusionPolicy(3, critic="own", actions="crosshair", mode_bonus=4.0)
+    new = FusionPolicy(3, critic="own", actions="crosshair", mode_bonus=4.0, crouch_walk=True, run_steer=True)
+    sd, widened = widen_body_choice(new, old.state_dict())
+    assert widened
+    new.load_state_dict(sd)
+    assert torch.equal(new.logits.bias[:-1], old.logits.bias) and new.logits.bias[-1].item() == -3.0
+    assert torch.equal(new.logits.weight[:-1], old.logits.weight) and not new.logits.weight[-1].any()
+    w_old, w_new = old.body[0].weight, new.body[0].weight
+    assert w_new.shape[1] == w_old.shape[1] + 1 and not w_new[:, w_old.shape[1] - 2].any()
+    assert torch.equal(torch.cat([w_new[:, :w_old.shape[1] - 2], w_new[:, -2:]], 1), w_old)
+    assert widen_body_choice(old, old.state_dict())[1] is False      # same shape: left alone
+
+
 def test_entropy_floor_keeps_every_allowed_option_possible():
     """With floor f, each allowed option has probability >= f / (number allowed); disallowed ones stay at 0; the
     replayed log-probability matches sampling; greedy actions ignore the floor."""
@@ -523,3 +596,54 @@ def test_task_aim_potential_points_at_the_task_target():
     ob["task"][2, 5] = 1.0                                         # inside the area
     phi = task_aim_potential(ob)
     assert phi[1] > 0.9 and phi[2] > 0.9 and phi[3] == 0
+
+
+def test_body_entropy_weight_scales_only_the_body_choice():
+    """--ent-body: the discrete entropy bonus weighs the body choice on its own (arm head unchanged)."""
+    from swarmfront_rl.ego.actions import CrosshairActions
+    A = CrosshairActions()
+    N = 3
+    std, lg = torch.full((N, 5), 0.3), (torch.randn(N, 3), torch.randn(N, 6))
+    masks = (torch.ones(N, 5), torch.ones(N, 2), [None, None])
+    _, both = A.entropy(std, lg, masks)
+    _, arm = A.entropy(std, lg, masks, (1.0, 0.0))
+    _, tenth = A.entropy(std, lg, masks, (1.0, 0.1))
+    assert torch.allclose(tenth, arm + 0.1 * (both - arm))
+
+
+def test_simple_sights_mask_the_trigger_while_the_sights_rise():
+    """simple_sights: no trigger while raising (0 < progress, not up); hip fire (down) and aimed fire (up) allowed."""
+    from swarmfront_rl.ego.actions import ARM_TRIGGER, MODE_STAND, CrosshairActions
+    A = CrosshairActions()
+    A.simple_sights = True
+    N = 3
+    self_f = torch.zeros(N, SELF_F)
+    self_f[:, 22] = 1.0                                   # weapon up, no cooldown
+    ob = {"self": self_f, "mode": torch.nn.functional.one_hot(torch.full((N,), MODE_STAND), 6).float(),
+          "arm": torch.tensor([[0.0, 0.0], [0.34, 0.0], [1.0, 1.0]])}   # down, rising, up
+    lg = (torch.tensor([[0.0, 0.0, 10.0]]).expand(N, 3), ob["mode"] * 10.0)
+    _, disc, (_, _, allowed) = A.sample(torch.zeros(N, 5), torch.full((N, 5), 0.3), lg, ob, greedy=True)
+    assert allowed[0][:, ARM_TRIGGER].tolist() == [True, False, True]
+    assert disc[:, 0].tolist()[0] == ARM_TRIGGER and disc[1, 0] != ARM_TRIGGER and disc[2, 0] == ARM_TRIGGER
+
+
+def test_solid_bodies_flag_and_contact_readout():
+    """User decision 2026-12-02: BodyEnvConfig.solid_bodies; each step's contacts per agent in outcome["bumps"]
+    (1 terrain, 2 unit, 4 blocked)."""
+    sf.load_unit_types(str(ROOT / "game" / "data" / "units"))
+    try:
+        cfg = sf.BodyEnvConfig()
+        assert cfg.solid_bodies is False
+        cfg.solid_bodies = True
+        cfg.units = [("german_rifleman_v1", 20)]
+        e = sf.BodyEnv(cfg, seed=4)
+        S = e.layout["slots"]
+        cont = np.zeros((2, S, 5), np.float32)
+        cont[..., 0] = 1.0                                         # everyone walks forward
+        disc = np.zeros((2, S, 3), np.int32)
+        for _ in range(30):
+            e.step(cont, disc)
+        b = np.array(e.outcome["bumps"])
+        assert b.shape == (2, S) and b.dtype == np.uint8 and (b & 4).any()   # someone got blocked
+    finally:
+        sf.use_builtin_unit_types()

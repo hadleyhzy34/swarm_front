@@ -273,12 +273,16 @@ public:
         d["friendly_kills"] = view(env_.friendly_kills(), {T, S}, self);
         d["shots"] = view(env_.shots(), {T, S}, self);
         d["hits"] = view(env_.hits(), {T, S}, self);
+        d["target_hits"] = view(env_.target_hits(), {T, S}, self);
         d["steps_alive"] = view(env_.steps_alive(), {T, S}, self);
         d["died"] = view(env_.died(), {T, S}, self);
         d["tasks_done"] = view(env_.tasks_done(), {T, S}, self);
+        d["bumps"] = view(env_.bumps(), {T, S}, self);
         d["first_verb"] = view(env_.first_verb(), {T, S}, self);
         d["first_d0"] = view(env_.first_d0(), {T, S}, self);
         d["first_arrive_s"] = view(env_.first_arrive_s(), {T, S}, self);
+        d["area_kills"] = view(env_.area_kills(), {T, S}, self);
+        d["area_enemies"] = view(env_.area_enemies(), {T, S}, self);
         return d;
     }
     nb::object static_layers(nb::handle self) {
@@ -387,6 +391,17 @@ NB_MODULE(_swarmfront, m) {
         .def_rw("aim_command", &BodyEnvConfig::aim_command)
         .def_rw("aim_settle_hold", &BodyEnvConfig::aim_settle_hold)
         .def_rw("aim_commit_max", &BodyEnvConfig::aim_commit_max)
+        .def_rw("crosshair", &BodyEnvConfig::crosshair)
+        .def_rw("ads_raise", &BodyEnvConfig::ads_raise)
+        .def_rw("ads_spread", &BodyEnvConfig::ads_spread)
+        .def_rw("simple_sights", &BodyEnvConfig::simple_sights)
+        .def_rw("ads_turn_scale", &BodyEnvConfig::ads_turn_scale)
+        .def_rw("crouch_walk", &BodyEnvConfig::crouch_walk)
+        .def_rw("run_steer", &BodyEnvConfig::run_steer)
+        .def_rw("strafe_speed", &BodyEnvConfig::strafe_speed)
+        .def_rw("solid_bodies", &BodyEnvConfig::solid_bodies)
+        .def_rw("look_pitch_rate", &BodyEnvConfig::look_pitch_rate)
+        .def_rw("fine_curve", &BodyEnvConfig::fine_curve)
         .def_rw("tasks", &BodyEnvConfig::tasks)
         // Per-task reward weights (magnitudes; signs are fixed by the term), e.g. set_reward("move_to", "time", 0.002)
         .def("set_reward", [](BodyEnvConfig& c, const std::string& verb, const std::string& term, float v) {
@@ -409,6 +424,13 @@ NB_MODULE(_swarmfront, m) {
         .def_rw("p_move_to", &TaskGenConfig::p_move_to)
         .def_rw("p_kill_at", &TaskGenConfig::p_kill_at)
         .def_rw("p_engage_from", &TaskGenConfig::p_engage_from)
+        .def_rw("p_attack_area", &TaskGenConfig::p_attack_area)
+        .def_rw("attack_min", &TaskGenConfig::attack_min)
+        .def_rw("attack_max", &TaskGenConfig::attack_max)
+        .def_rw("attack_radius_min", &TaskGenConfig::attack_radius_min)
+        .def_rw("attack_radius_max", &TaskGenConfig::attack_radius_max)
+        .def_rw("attack_budget_s", &TaskGenConfig::attack_budget_s)
+        .def_rw("attack_end_cleared", &TaskGenConfig::attack_end_cleared)
         .def_rw("goal_min", &TaskGenConfig::goal_min)
         .def_rw("goal_max", &TaskGenConfig::goal_max)
         .def_rw("goal_log", &TaskGenConfig::goal_log)

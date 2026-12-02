@@ -85,6 +85,8 @@ struct UnitControl {
     // fired without aiming first is a hip shot (2.5x spread). Off: any stillness settles (the earlier rule).
     bool aim_gated = false;
     bool aimed = false;
+    float aimed_spread = 1.0f;      // spread multiplier while aimed (sights up; M3 E6, user decision 2026-11-29)
+    bool settle = true;             // false (simple sights): no settle timer; aimed = 1x, a hip shot (gated) = 2.5x
 };
 
 constexpr float kMaxAimYaw = 1.0472f;    // 60 degrees
@@ -260,6 +262,15 @@ public:
     std::vector<uint16_t> integrity;  // penetrating hits left before destruction (1 for units)
     std::vector<float> prev_x, prev_y, prev_heading;  // for render interpolation
     std::vector<uint8_t> team_of, type_of, alive, moving;
+    // Per slot, set each tick by update_movement for controlled infantry (M3, user decision 2026-12-02): kBumpTerrain =
+    // the commanded step went into terrain (building, water, wall, hedge), kBumpUnit = it came closer to another unit
+    // than the bodies' spacing, kBumpBlocked = the unit moved less than half the commanded step.
+    std::vector<uint8_t> bump;
+    static constexpr uint8_t kBumpTerrain = 1, kBumpUnit = 2, kBumpBlocked = 4;
+    // Solid bodies (M3, user decision 2026-12-02): controlled infantry can't move closer to another live unit than the
+    // bodies' spacing (radii + 0.2 m), as with walls (it slides along or stops); off: units shove each other apart.
+    void set_solid_bodies(bool on) { solid_bodies_ = on; }
+    bool solid_bodies() const { return solid_bodies_; }
     std::vector<uint8_t> controlled;  // 1 = driven by UnitControl (ADR 0010): no orders, auto-targeting or auto-fire
     std::vector<uint8_t> stance;  // Stance (current, settled)
     std::vector<uint32_t> gen;
@@ -307,6 +318,7 @@ private:
     size_t alive_count_ = 0;
 
     std::vector<UnitAux> aux_;
+    bool solid_bodies_ = false;
     std::vector<uint32_t> free_slots_;
     std::array<TeamState, kTeams> teams_{};
     std::array<FactionDef, kTeams> factions_{};

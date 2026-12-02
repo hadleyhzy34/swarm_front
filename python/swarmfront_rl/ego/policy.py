@@ -63,11 +63,14 @@ class ActorCritic(nn.Module):
     encode(ob, crops) -> [N, hidden] (the GRU input)."""
 
     def _init_heads(self, d: int, hidden: int, init_std: tuple, critic: str, critic_geo: CropGeometry,
-                    init_move: float = INIT_MOVE, state_std: bool = False) -> None:
+                    init_move: float = INIT_MOVE, state_std: bool = False, ads_std: bool = False) -> None:
         """Call after _set_actions (the action set fixes the discrete heads).
 
         state_std (user decision 2026-11-28): the action noise comes from a head on the GRU state, so the policy can be
-        calm when it wants to hold still and loose when it explores; off: one global noise level per action."""
+        calm when it wants to hold still and loose when it explores; off: one global noise level per action.
+        ads_std (user decision 2026-12-02, px9): with the sights up the noise comes from its own head (std_ads), so the
+        noise that navigation and search want can't leak into fine aim (px8: turn noise with the sights up 0.1 -> 0.5-0.7
+        once the KL to px6 ended; M3 E6). Needs state_std. Loading a checkpoint without it copies std_head."""
         assert critic in ("own", "priv")
         self.hidden = hidden
         self.critic = critic
@@ -79,6 +82,11 @@ class ActorCritic(nn.Module):
             nn.init.zeros_(self.std_head.weight)
             with torch.no_grad():
                 self.std_head.bias.copy_(torch.tensor(init_std, dtype=torch.float32).log())
+            if ads_std:
+                self.std_ads = nn.Linear(hidden, N_CONT)
+                with torch.no_grad():
+                    self.std_ads.weight.copy_(self.std_head.weight)
+                    self.std_ads.bias.copy_(self.std_head.bias)
         else:
             self.log_std = nn.Parameter(torch.tensor(init_std, dtype=torch.float32).log())
         self.logits = nn.Linear(hidden, sum(self.actions.disc))
@@ -102,12 +110,12 @@ class ActorCritic(nn.Module):
                 off += n
 
     def _set_actions(self, actions: str, disc_floor: float = 0.0, mode_bonus: float = 0.0,
-                     aim_command: bool = False) -> int:
+                     aim_command: bool = False, crouch_walk: bool = False, run_steer: bool = False) -> int:
         """Pick the action set (actions.py); returns the number of body-mode features the body stream reads.
 
         mode_bonus (body_arm): a learnable scalar added to the logit of the body option equal to the current mode, so
         the mode persists unless the policy prefers a change (no separate "keep" option). 0 = off."""
-        self.actions: ActionSet = make_actions(actions, disc_floor, aim_command)
+        self.actions: ActionSet = make_actions(actions, disc_floor, aim_command, crouch_walk, run_steer)
         self.mode_bonus = (nn.Parameter(torch.tensor(float(mode_bonus)))
                            if mode_bonus and self.actions.n_mode else None)
         return self.actions.n_mode
@@ -116,7 +124,7 @@ class ActorCritic(nn.Module):
         """The current-mode bonus on the body choice (the last discrete head of body_arm)."""
         if self.mode_bonus is None:
             return logits
-        return logits[:-1] + (logits[-1] + self.mode_bonus * ob["mode"],)
+        return logits[:-1] + (logits[-1] + self.mode_bonus * ob["mode"][:, :logits[-1].shape[-1]],)
 
     def body_input(self, ob: dict, *parts: torch.Tensor) -> torch.Tensor:
         """Body-stream input: the given body features, plus the body-mode one-hot if the action set has modes."""
@@ -133,15 +141,23 @@ class ActorCritic(nn.Module):
     def _autocast(self, x: torch.Tensor):
         return torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp and x.is_cuda)
 
-    def encode_amp(self, ob: dict, crops: torch.Tensor) -> torch.Tensor:
-        with self._autocast(crops):
+    def encode_amp(self, ob: dict, crops) -> torch.Tensor:
+        with self._autocast(crops["view"] if isinstance(crops, dict) else crops):
             x = self.encode(ob, crops)
         return x.float()
 
-    def heads(self, h: torch.Tensor, priv: torch.Tensor | None = None):
-        """Actor heads and the value. priv: critic_maps rows (needed by the "priv" critic, ignored by "own")."""
+    def heads(self, h: torch.Tensor, priv: torch.Tensor | None = None, ob: dict | None = None):
+        """Actor heads and the value. priv: critic_maps rows (needed by the "priv" critic, ignored by "own").
+        ob: the rows' observations (the sights-up noise head reads ob["arm"]; required when it exists)."""
         mu = torch.tanh(self.mu(h))
-        std = (self.std_head(h).clamp(-4.0, 0.5).exp() if self.state_std else self.log_std.exp().expand_as(mu))
+        if not self.state_std:
+            std = self.log_std.exp().expand_as(mu)
+        elif getattr(self, "std_ads", None) is not None:
+            assert ob is not None, "the sights-up noise head needs ob"
+            up = (ob["arm"][:, 1] > 0.5)[:, None]
+            std = torch.where(up, self.std_ads(h), self.std_head(h)).clamp(-4.0, 0.5).exp()
+        else:
+            std = self.std_head(h).clamp(-4.0, 0.5).exp()
         logits = torch.split(self.logits(h), self.actions.disc, -1)
         if self.critic == "own":
             v = self.value(h)
@@ -162,8 +178,8 @@ class ActorCritic(nn.Module):
         """Joint log-probability of the heads that count (masks = actions.masks(ob, disc), or legacy (cont, disc))."""
         return self.actions.log_prob(mu, std, logits, cont, disc, self._masks(masks, logits))
 
-    def entropy(self, std, logits, masks) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.actions.entropy(std, logits, self._masks(masks, logits))
+    def entropy(self, std, logits, masks, head_w=None) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.actions.entropy(std, logits, self._masks(masks, logits), head_w)
 
     @torch.no_grad()
     def act(self, ob: dict, crops: torch.Tensor, h: torch.Tensor, greedy: bool = False,
@@ -173,8 +189,9 @@ class ActorCritic(nn.Module):
 
         Masked heads get their fixed no-op value instead of a sample and add nothing to the log-prob (actions.py)."""
         h = self.gru(self.encode_amp(ob, crops), h)
-        mu, std, logits, v = self.heads(h, priv)
+        mu, std, logits, v = self.heads(h, priv, ob)
         logits = self.adjust_logits(logits, ob)
+        self.last_dist = (mu, std, logits)                    # the action distribution (teacher labels, diagnostics)
         cont, disc, masks = self.actions.sample(mu, std, logits, ob, greedy)
         return cont, disc, self.log_prob(mu, std, logits, cont, disc, masks), v, h
 
@@ -189,7 +206,17 @@ class ActorCritic(nn.Module):
         sub = {k: v[idx] for k, v in ob.items() if torch.is_tensor(v) and v.dim() > 0 and v.shape[0] == R}
         priv = (critic_maps(static, ob["pose"], ob["self"], ob["agent"], idx, world_wh)
                 if self.critic == "priv" else None)
-        c, d, lp, v, hn = self.act(sub, crop_maps(static, sub["pose"], world_wh, geo), h[idx], greedy, priv)
+        if getattr(self, "view", False):                                       # first-person policy (M3 §7)
+            from .view import minimap_units, render_view
+            crops = {"view": render_view(static, sub, world_wh)}
+            if self.minimap:
+                crops["map"] = torch.cat([crop_maps(static, sub["pose"], world_wh, geo),
+                                          minimap_units(ob["pose"], ob["agent"], idx, sub, geo)], 1)
+            self.last_view = (idx, crops["view"])                              # for belief.BeliefTracker (training)
+        else:
+            crops = crop_maps(static, sub["pose"], world_wh, geo)
+        c, d, lp, v, hn = self.act(sub, crops, h[idx], greedy, priv)
+        self.last_idx = idx
         cont = torch.zeros(R, c.shape[1], device=c.device, dtype=c.dtype)
         disc = torch.zeros(R, d.shape[1], device=d.device, dtype=d.dtype)
         logp, value, h = torch.zeros(R, device=c.device), torch.zeros(R, device=c.device), h.clone()

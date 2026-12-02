@@ -48,8 +48,9 @@ def aim_potential(ob: dict, scale: float = 0.25) -> torch.Tensor:
     return torch.where(seen & ob["agent"], torch.exp(-err / scale), torch.zeros_like(err))
 
 
-def task_aim_potential(ob: dict, scale: float = 0.25) -> torch.Tensor:
-    """phi = exp(-err / scale) with err the angle from the weapon to the agent's task target (see the module doc)."""
+def task_aim_error(ob: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per row: angle (rad) from the weapon to the task's target, whether there is one (KILL_AT always; ENGAGE_FROM
+    inside the area with an enemy in sight), and whether a KILL_AT target is in sight."""
     from .obs import VERBS
     verb, task = ob["task_verb"], ob["task"]
     yaw = ob["self"][:, 7] * 1.0472
@@ -60,6 +61,11 @@ def task_aim_potential(ob: dict, scale: float = 0.25) -> torch.Tensor:
     err_place = torch.remainder(bearing - yaw + torch.pi, 2 * torch.pi).sub(torch.pi).abs()
     err_kill = torch.where(seen_t, err_t, err_place)
     err_eng, seen_e = aim_error(ob)
-    phi = torch.zeros_like(yaw)
-    phi = torch.where(kill, torch.exp(-err_kill / scale), phi)
-    return torch.where(engage & seen_e, torch.exp(-err_eng / scale), phi)
+    err = torch.where(kill, err_kill, err_eng)
+    return err, kill | (engage & seen_e), kill & seen_t
+
+
+def task_aim_potential(ob: dict, scale: float = 0.25) -> torch.Tensor:
+    """phi = exp(-err / scale) with err the angle from the weapon to the agent's task target (see the module doc)."""
+    err, has, _ = task_aim_error(ob)
+    return torch.where(has, torch.exp(-err / scale), torch.zeros_like(err))

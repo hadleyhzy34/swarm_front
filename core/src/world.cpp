@@ -29,7 +29,7 @@ void World::new_game(uint32_t seed, bool default_roster) {
     alive_count_ = 0;
 
     for (auto* v : {&x, &y, &heading, &cooldown, &prev_x, &prev_y, &prev_heading, &next_x_, &next_y_}) v->clear();
-    for (auto* v : {&team_of, &type_of, &alive, &moving, &stance, &controlled}) v->clear();
+    for (auto* v : {&team_of, &type_of, &alive, &moving, &stance, &controlled, &bump}) v->clear();
     gen.clear();
     integrity.clear();
     aux_.clear();
@@ -115,7 +115,7 @@ UnitId World::spawn(UnitType type, int team, Vec2 p, float h) {
     } else {
         s = static_cast<uint32_t>(x.size());
         for (auto* v : {&x, &y, &heading, &cooldown, &prev_x, &prev_y, &prev_heading, &next_x_, &next_y_}) v->push_back(0.0f);
-        for (auto* v : {&team_of, &type_of, &alive, &moving, &stance, &controlled}) v->push_back(0);
+        for (auto* v : {&team_of, &type_of, &alive, &moving, &stance, &controlled, &bump}) v->push_back(0);
         gen.push_back(1);
         integrity.push_back(0);
         aux_.emplace_back();
@@ -856,6 +856,7 @@ void World::update_movement() {
         if (!alive[s]) continue;
         next_x_[s] = x[s];
         next_y_[s] = y[s];
+        bump[s] = 0;
         const UnitDef& d = def(type_of[s]);
         if (d.speed <= 0.0f) { moving[s] = 0; continue; }
         const UnitAux& a = aux_[s];
@@ -909,14 +910,35 @@ void World::update_movement() {
 
         Vec2 np = p + vel * kDt + push * 0.6f;
         // Controlled infantry can't walk through walls and hedges (a unit already overlapping one may walk out).
-        const bool walls = controlled[s] && d.category == Category::Infantry && !cover_blocks(p, d.radius);
-        auto free_at = [&](Vec2 q) { return map_.passable_at(q, mc) && !(walls && cover_blocks(q, d.radius)); };
+        const bool body = controlled[s] && d.category == Category::Infantry;
+        const bool walls = body && !cover_blocks(p, d.radius);
+        auto terrain_free = [&](Vec2 q) { return map_.passable_at(q, mc) && !(walls && cover_blocks(q, d.radius)); };
+        // Another live unit closer to q than the bodies' spacing, and closer than from p (moving away is allowed).
+        auto unit_near = [&](Vec2 q) {
+            bool hit = false;
+            query_radius(q, d.radius + 3.5f, [&](size_t o) {
+                if (hit || o == s || !alive[o]) return;
+                const float min_d = d.radius + def(type_of[o]).radius + 0.2f;
+                const float dq = dist_sq(q, pos(o));
+                if (dq < min_d * min_d && dq < dist_sq(p, pos(o)) - 1e-6f) hit = true;
+            });
+            return hit;
+        };
+        const bool solid = body && solid_bodies_;
+        auto free_at = [&](Vec2 q) { return terrain_free(q) && !(solid && unit_near(q)); };
+        if (body) {                                       // contact readout (both modes)
+            const Vec2 want = p + vel * kDt;
+            if (vel.length_sq() > 1e-4f && !terrain_free(want)) bump[s] |= kBumpTerrain;
+            if (vel.length_sq() > 1e-4f && unit_near(want)) bump[s] |= kBumpUnit;
+        }
         if (!free_at(np)) {
             Vec2 nx{np.x, p.y}, ny{p.x, np.y};
             if (free_at(nx)) np = nx;
             else if (free_at(ny)) np = ny;
             else if (map_.passable_at(p, mc)) np = p;
         }
+        if (body && vel.length_sq() > 1e-4f && dist_sq(np, p) < 0.25f * (vel * kDt).length_sq())
+            bump[s] |= kBumpBlocked;
         np.x = clamp(np.x, 0.1f, max_x);
         np.y = clamp(np.y, 0.1f, max_y);
         next_x_[s] = np.x;
@@ -1436,8 +1458,10 @@ void World::fire_aimed(size_t s) {
     if (w.indirect) return;  // artillery is not body-controlled yet
     UnitAux& a = aux_[s];
     cooldown[s] = w.reload * rng_.range(0.9f, 1.1f);
-    const float settle = 1.0f + 1.5f * std::exp(-a.aim_still / 0.4f);
-    const float sigma = w.dispersion * move_dispersion(s) * stance_mult_dispersion(s) * settle;
+    const float settle = a.control.settle ? 1.0f + 1.5f * std::exp(-a.aim_still / 0.4f)
+                                          : (a.control.aim_gated && !a.control.aimed ? 2.5f : 1.0f);
+    const float ads = a.control.aim_gated && a.control.aimed ? a.control.aimed_spread : 1.0f;
+    const float sigma = w.dispersion * move_dispersion(s) * stance_mult_dispersion(s) * settle * ads;
     const float yaw = heading[s] + a.aim_yaw + rng_.gaussian() * sigma;
     const float pitch = a.aim_pitch + rng_.gaussian() * sigma;
     const float o[3] = {x[s], y[s], map_.surface_height(pos(s)) + muzzle_height(s)};

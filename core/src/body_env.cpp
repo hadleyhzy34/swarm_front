@@ -53,6 +53,12 @@ std::array<TaskReward, kTaskCount> default_task_rewards() {
     ef.outside = 0.004f;
     ef.kill = 1.0f;
     ef.hit = 0.1f;
+    TaskReward& aa = r[kTaskAttackArea];  // kill enemies inside the area, from anywhere (user, 2026-11-28)
+    aa.death = 1.0f;
+    aa.friendly = 1.0f;
+    aa.kill = 1.0f;
+    aa.hit = 0.1f;
+    aa.alive = 0.002f;  // v2 (user, 2026-11-29): a survival bonus instead of the time cost; ends on budget / cleared
     return r;
 }
 
@@ -62,6 +68,7 @@ const char* task_verb_name(int verb) {
         case kTaskMoveTo: return "move_to";
         case kTaskKillAt: return "kill_at";
         case kTaskEngageFrom: return "engage_from";
+        case kTaskAttackArea: return "attack_area";
         default: return "?";
     }
 }
@@ -86,18 +93,21 @@ BodyEnv::BodyEnv(BodyEnvConfig cfg) : cfg_(std::move(cfg)) {
     was_agent_.assign(T * S, 0);
     mode_.assign(T * S, kModeStand);
     for (auto* v : {&committing_, &aimed_}) v->assign(T * S, 0);
-    for (auto* v : {&commit_t_, &aim_tgt_yaw_, &aim_tgt_pitch_, &under_fire_prev_}) v->assign(T * S, 0.0f);
+    for (auto* v : {&commit_t_, &aim_tgt_yaw_, &aim_tgt_pitch_, &under_fire_prev_, &ads_t_}) v->assign(T * S, 0.0f);
     proprio_.assign(T * S * kProprioCount, 0.0f);
     entities_.assign(S * kEntityCount, 0.0f);
     entity_type_.assign(S, -1);
     sight_.assign(T * S * K, -1);
     sight_n_.assign(T * S, 0);
     reward_.assign(T * S, 0.0f);
+    bumps_.assign(T * S, 0);
     task_out_.assign(T * S * kTkCount, 0.0f);
     task_geo_.assign(T * S, -1.0f);
     embod_.assign(T * S * kEmCount, 0.0f);
     tasks_.assign(T * S, AgentTask{});
-    for (auto* v : {&kills_, &fkills_, &shots_, &hits_, &steps_alive_, &tasks_done_, &first_verb_}) v->assign(T * S, 0);
+    for (auto* v : {&kills_, &fkills_, &shots_, &hits_, &steps_alive_, &tasks_done_, &first_verb_, &target_hits_,
+                    &area_kills_, &area_enemies_})
+        v->assign(T * S, 0);
     reset(0);
 }
 
@@ -113,6 +123,7 @@ void BodyEnv::reset(uint32_t seed) {
         world_.set_map_spec(spec);
     }
     world_.new_game(seed, /*default_roster=*/false);
+    world_.set_solid_bodies(cfg_.solid_bodies);
     for (int t = 0; t < kTeams; ++t) world_.set_resources(t, 0.0f, 0.0f);
     spawn_spacing_ = spawn_units(world_, cfg_, seed, nullptr);
     spawn_dummies(seed);
@@ -126,7 +137,10 @@ void BodyEnv::reset(uint32_t seed) {
     std::fill(died_.begin(), died_.end(), uint8_t{0});
     std::fill(mode_.begin(), mode_.end(), static_cast<uint8_t>(kModeStand));
     for (auto* v : {&committing_, &aimed_}) std::fill(v->begin(), v->end(), uint8_t{0});
-    for (auto* v : {&kills_, &fkills_, &shots_, &hits_, &steps_alive_, &tasks_done_}) std::fill(v->begin(), v->end(), 0);
+    std::fill(ads_t_.begin(), ads_t_.end(), 0.0f);
+    for (auto* v : {&kills_, &fkills_, &shots_, &hits_, &steps_alive_, &tasks_done_, &target_hits_, &area_kills_,
+                    &area_enemies_})
+        std::fill(v->begin(), v->end(), 0);
     build_static();
     build_walkable();
     generate_tasks(seed);
@@ -267,6 +281,14 @@ bool BodyEnv::assign_kill(size_t i, size_t slot, size_t target) {
     return true;
 }
 
+int BodyEnv::enemies_inside(int team, Vec2 c, float r) const {
+    int n = 0;
+    world_.query_radius(c, r, [&](size_t u) {
+        if (world_.team_of[u] != team && mobile(world_, u) && (world_.pos(u) - c).length() <= r) ++n;
+    });
+    return n;
+}
+
 void BodyEnv::hand_over_to_survive(size_t i, Vec2 anchor) {
     AgentTask& tk = tasks_[i];
     tk = AgentTask{};
@@ -291,7 +313,7 @@ void BodyEnv::generate_tasks(uint32_t seed) {
     Rng rng(hash_u32(seed ^ 0x7a5c0001u));
     const float margin = 4.0f;
     std::vector<size_t> enemies[kTeams];  // live mobile units of the other side (KILL_AT / ENGAGE_FROM targets)
-    if (g.p_kill_at > 0.0f || g.p_engage_from > 0.0f)
+    if (g.p_kill_at > 0.0f || g.p_engage_from > 0.0f || g.p_attack_area > 0.0f)
         for (size_t u = 0; u < world_.slot_count(); ++u)
             if (mobile(world_, u))
                 for (int t = 0; t < kTeams; ++t)
@@ -342,6 +364,27 @@ void BodyEnv::generate_tasks(uint32_t seed) {
                     if (d < g.engage_min || d > g.engage_max) continue;
                     moving = assign_move_to(i, s, place, g.engage_radius, kTaskEngageFrom);
                 }
+            } else if (u < g.p_move_to + g.p_kill_at + g.p_engage_from + g.p_attack_area) {
+                std::vector<size_t> near;
+                for (size_t e : enemies[t]) {
+                    const float d = (world_.pos(e) - p).length();
+                    if (d >= g.attack_min && d <= g.attack_max) near.push_back(e);
+                }
+                if (!near.empty()) {  // the area is centred near an enemy, which stays inside it
+                    const float r = rng.range(g.attack_radius_min, std::max(g.attack_radius_min, g.attack_radius_max));
+                    Vec2 c = world_.pos(pick(near)) + dir_from_angle(rng.range(-kPi, kPi)) * (0.5f * r * rng.next_float());
+                    c.x = clamp(c.x, margin, m.world_w() - margin);
+                    c.y = clamp(c.y, margin, m.world_h() - margin);
+                    AgentTask& tk = tasks_[i];
+                    tk = AgentTask{};
+                    tk.verb = kTaskAttackArea;
+                    tk.anchor = c;
+                    tk.radius = r;
+                    tk.issued_tick = world_.tick_count();
+                    tk.d0 = (c - p).length();
+                    area_enemies_[i] += enemies_inside(t, c, r);
+                    moving = true;
+                }
             }
             if (!moving) {
                 AgentTask& tk = tasks_[i];
@@ -370,6 +413,7 @@ bool BodyEnv::set_task(int team, int slot, int verb, Vec2 anchor, float radius) 
         tk.radius = radius;
         tk.issued_tick = world_.tick_count();
         tasks_[i] = tk;
+        if (verb == kTaskAttackArea) area_enemies_[i] += enemies_inside(team, anchor, radius);
     }
     write_outputs();
     return true;
@@ -410,10 +454,76 @@ void BodyEnv::spawn_dummies(uint32_t seed) {
     }
 }
 
-void BodyEnv::control_body_arm(size_t i, size_t s, const float* c, const int32_t* d, float dz) {
+namespace {
+constexpr Stance kPostureOfMode[kModeCount] = {Stance::Stand, Stance::Stand,  Stance::Prone, Stance::Stand,
+                                               Stance::Crouch, Stance::Prone, Stance::Crouch};
+
+// Body-mode movement rules (BodyEnvConfig::run_steer, strafe_speed; user decisions 2026-11-29): the commanded
+// body-frame move vector (already clipped to the unit disc) -> the one the body carries out.
+Vec2 shape_move(Vec2 m, int mode, const BodyEnvConfig& cfg) {
+    if (mode == kModeRun && cfg.run_steer) return Vec2{std::max(0.0f, m.x), 0.0f};  // forward only, steer by turning
+    const float l = m.length();
+    if (cfg.strafe_speed >= 1.0f || l < 1e-6f) return m;
+    const float f = std::max(0.0f, m.x / l);  // cos of the angle from forward, 0 sideways and backwards
+    return m * (cfg.strafe_speed + (1.0f - cfg.strafe_speed) * f * f);
+}
+}  // namespace
+
+void BodyEnv::control_crosshair(size_t i, size_t s, const float* c, const int32_t* d) {
     const UnitAux& a = world_.aux_of(s);
-    static constexpr Stance kPostureOf[kModeCount] = {Stance::Stand, Stance::Stand, Stance::Prone,
-                                                      Stance::Stand, Stance::Crouch, Stance::Prone};
+    const int n_body = cfg_.crouch_walk ? kBodyCount : kBodyCrouchWalk;
+    mode_[i] = static_cast<uint8_t>(clamp(d[kDiscBody], 0, n_body - 1));  // the body choice is the mode
+    const int mode = mode_[i];
+    const bool moves = mode_moves(mode);
+    int arm = clamp(d[kDiscArm], 0, kArmCount - 1);
+    if (arm == kArmAim && moves) arm = kArmNothing;  // the sights only come up standing still
+    auto curve = [&](float v) { return cfg_.fine_curve ? v * std::fabs(v) : v; };
+    UnitControl uc;
+    if (moves) {
+        uc.move = Vec2{clean(c[kContMoveFwd]), clean(c[kContMoveLeft])};
+        const float l = uc.move.length();
+        if (l > 1.0f) uc.move = uc.move * (1.0f / l);
+        uc.move = shape_move(uc.move, mode, cfg_);
+    }
+    // full rate in every mode, aiming included; ads_turn_scale with the sights up (as observed at the step's start)
+    const float fine = aimed_[i] != 0 ? cfg_.ads_turn_scale : 1.0f;
+    uc.turn = curve(clean(c[kContTurn])) * fine;
+    const float dt = kDt * static_cast<float>(std::max(1, cfg_.control_ticks));
+    uc.aim_yaw = 0.0f;                     // the weapon points along the body: the crosshair is the view centre
+    uc.aim_pitch = clamp(a.aim_pitch + curve(clean(c[kContAimPitch])) * cfg_.look_pitch_rate * fine * dt,
+                         -kMaxAimPitch, kMaxAimPitch);
+    uc.trigger = arm == kArmTrigger;       // any state: hip fire unless the sights are up
+    if (cfg_.simple_sights) {
+        // the weapon reloading (a shot since the sights came up, or not yet ready): the sights are down and can't rise
+        const bool reloading = world_.cooldown[s] > dt;
+        const bool up = ads_t_[i] >= cfg_.ads_raise - 1e-4f;
+        const bool raising = ads_t_[i] > 0.0f && !up;
+        if (raising && arm == kArmTrigger) arm = kArmAim, uc.trigger = false;  // no trigger while raising
+        const bool keep = !moves && !reloading && (arm == kArmAim || (arm == kArmTrigger && up));
+        ads_t_[i] = keep ? std::min(ads_t_[i] + dt, cfg_.ads_raise) : 0.0f;
+        aimed_[i] = keep && (up || ads_t_[i] >= cfg_.ads_raise - 1e-4f) ? 1 : 0;
+        uc.settle = false;
+    } else {
+        // sights: raised by aim (standing still), kept up by aim or trigger, lowered by anything else or by moving
+        const bool keep = !moves && (arm == kArmAim || (arm == kArmTrigger && ads_t_[i] > 0.0f));
+        ads_t_[i] = keep ? std::min(ads_t_[i] + dt, cfg_.ads_raise) : 0.0f;
+        aimed_[i] = keep && ads_t_[i] >= cfg_.ads_raise - 1e-4f ? 1 : 0;
+    }
+    uc.aim_gated = true;
+    uc.aimed = aimed_[i] != 0;
+    uc.aimed_spread = cfg_.ads_spread;
+    uc.speed = mode == kModeRun ? SpeedMode::Run : SpeedMode::Walk;  // crawl: prone sets the speed
+    uc.stance = kPostureOfMode[mode];
+    world_.set_control(world_.id_of(s), uc);
+}
+
+void BodyEnv::control_body_arm(size_t i, size_t s, const float* c, const int32_t* d, float dz) {
+    if (cfg_.crosshair) {
+        control_crosshair(i, s, c, d);
+        return;
+    }
+    const UnitAux& a = world_.aux_of(s);
+    static constexpr const Stance* kPostureOf = kPostureOfMode;
     if (cfg_.aim_command && committing_[i]) {  // an aim commitment: the env carries it out, actions are ignored
         UnitControl uc;
         uc.aim_yaw = aim_tgt_yaw_[i];
@@ -424,7 +534,8 @@ void BodyEnv::control_body_arm(size_t i, size_t s, const float* c, const int32_t
         world_.set_control(world_.id_of(s), uc);
         return;
     }
-    mode_[i] = static_cast<uint8_t>(clamp(d[kDiscBody], 0, kBodyCount - 1));  // the body choice is the mode
+    const int n_body = cfg_.crouch_walk ? kBodyCount : kBodyCrouchWalk;
+    mode_[i] = static_cast<uint8_t>(clamp(d[kDiscBody], 0, n_body - 1));  // the body choice is the mode
     const int mode = mode_[i];
     const bool moves = mode_moves(mode);
     int arm = clamp(d[kDiscArm], 0, kArmCount - 1);
@@ -438,6 +549,7 @@ void BodyEnv::control_body_arm(size_t i, size_t s, const float* c, const int32_t
             const float l2 = uc.move.length();
             uc.move = l2 <= dz ? Vec2{0.0f, 0.0f} : uc.move * (dead(std::min(l2, 1.0f), dz) / l2);
         }
+        uc.move = shape_move(uc.move, mode, cfg_);
     }
     uc.turn = arm == kArmNothing ? dead(clean(c[kContTurn]), dz) : 0.0f;  // aiming or firing: the body stays still
     if (arm == kArmAim) {
@@ -483,6 +595,7 @@ BodyStepInfo BodyEnv::step(const float* cont, const int32_t* disc) {
     BodyStepInfo info;
     std::fill(reward_.begin(), reward_.end(), 0.0f);
     std::fill(done_.begin(), done_.end(), uint8_t{0});
+    std::fill(bumps_.begin(), bumps_.end(), uint8_t{0});
     if (over_) {
         info.episode_over = true;
         info.tick = world_.tick_count();
@@ -551,6 +664,9 @@ BodyStepInfo BodyEnv::step(const float* cont, const int32_t* disc) {
     };
     for (int k = 0; k < cfg_.control_ticks && !over_; ++k) {
         world_.tick();
+        for (int t = 0; t < kTeams; ++t)                  // contacts of this step (readout)
+            for (size_t s = 0; s < S && s < world_.bump.size(); ++s)
+                if (is_agent(s, t)) bumps_[static_cast<size_t>(t) * S + s] |= world_.bump[s];
         for (const ShotEvent& ev : world_.drain_shots()) {
             int t = 0;
             const long i = ev.shooter >= 0 ? agent_index(static_cast<uint32_t>(ev.shooter), &t) : -1;
@@ -564,8 +680,11 @@ BodyStepInfo BodyEnv::step(const float* cont, const int32_t* disc) {
                 const bool counts = tk.verb == kTaskKillAt ? ev.target == tk.target && world_.gen[static_cast<size_t>(
                                                                  ev.target)] == tk.target_gen
                                   : tk.verb == kTaskEngageFrom ? inside(static_cast<size_t>(i))
-                                                               : true;
+                                  : tk.verb == kTaskAttackArea
+                                      ? (world_.pos(static_cast<size_t>(ev.target)) - tk.anchor).length() <= tk.radius
+                                      : true;
                 if (counts) reward_[static_cast<size_t>(i)] += cfg_.task_reward[tk.verb].hit;
+                if (tk.verb == kTaskKillAt && counts) ++target_hits_[static_cast<size_t>(i)];
             }
         }
         for (const DeathEvent& d : world_.drain_deaths()) {
@@ -593,6 +712,12 @@ BodyStepInfo BodyEnv::step(const float* cont, const int32_t* disc) {
                 } else if (tk.verb == kTaskEngageFrom) {
                     if (inside(static_cast<size_t>(i))) {
                         reward_[static_cast<size_t>(i)] += rw.kill;
+                        if (++tk.kills_inside == 1) succeed(static_cast<size_t>(i));  // the task goes on
+                    }
+                } else if (tk.verb == kTaskAttackArea) {
+                    if ((d.pos - tk.anchor).length() <= tk.radius) {  // the victim died inside the area
+                        reward_[static_cast<size_t>(i)] += rw.kill;
+                        ++area_kills_[static_cast<size_t>(i)];
                         if (++tk.kills_inside == 1) succeed(static_cast<size_t>(i));  // the task goes on
                     }
                 } else {
@@ -667,6 +792,13 @@ BodyStepInfo BodyEnv::step(const float* cont, const int32_t* disc) {
                         reward_[i] -= rw.time;
                         tk.anchor = world_.pos(ts);  // the place argument follows the target
                     }
+                } else if (tk.verb == kTaskAttackArea) {
+                    if (tk.kills_inside == 0) reward_[i] -= rw.time;  // until its first kill inside the area
+                    const TaskGenConfig& g = cfg_.tasks;
+                    const float age = static_cast<float>(world_.tick_count() - tk.issued_tick) * kDt;
+                    if ((g.attack_budget_s > 0.0f && age >= g.attack_budget_s) ||
+                        (g.attack_end_cleared && enemies_inside(t, tk.anchor, tk.radius) == 0))
+                        hand_over_to_survive(i, p);  // budget spent or area cleared: SURVIVE where it stands
                 } else if (tk.verb == kTaskEngageFrom) {
                     if (!tk.arrived) {
                         reward_[i] -= rw.time;
@@ -768,7 +900,10 @@ void BodyEnv::write_outputs() {
             const float rt = unit_def(static_cast<UnitType>(world_.type_of[s])).ready_time;
             p[kPrWeaponReady] = a.weapon_ready ? 1.0f : (rt > 0.0f ? std::min(1.0f, a.ready_timer / rt) : 1.0f);
             if (cfg_.body_arm) p[kPrModeWalk + std::min<int>(mode_[i], kModeCount - 1)] = 1.0f;
-            if (cfg_.aim_command) {
+            if (cfg_.crosshair) {
+                p[kPrAiming] = cfg_.ads_raise > 0.0f ? std::min(1.0f, ads_t_[i] / cfg_.ads_raise) : 1.0f;
+                p[kPrAimed] = aimed_[i] ? 1.0f : 0.0f;
+            } else if (cfg_.aim_command) {
                 p[kPrAiming] = committing_[i] ? 1.0f : 0.0f;
                 p[kPrAimed] = aimed_[i] ? 1.0f : 0.0f;
             }
@@ -858,7 +993,8 @@ std::vector<std::string> BodyEnv::proprio_names() {
             "stance_stand", "stance_crouch", "stance_prone", "stance_change", "aim_yaw", "aim_pitch", "aim_still",
             "cooldown", "under_fire", "last_move_fwd", "last_move_left", "last_turn", "last_trigger", "last_walk",
             "last_run", "last_crawl", "target_stand", "target_crouch", "target_prone", "weapon_ready",
-            "mode_walk", "mode_run", "mode_crawl", "mode_stand", "mode_crouch", "mode_prone", "aiming", "aimed"};
+            "mode_walk", "mode_run", "mode_crawl", "mode_stand", "mode_crouch", "mode_prone", "mode_crouch_walk", "aiming",
+            "aimed"};
 }
 
 std::vector<std::string> BodyEnv::entity_names() {

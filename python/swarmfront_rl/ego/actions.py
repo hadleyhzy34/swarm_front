@@ -26,6 +26,10 @@ It applies to sampling and to the log-probability; greedy actions are unaffected
   direction) that the env carries out as one committed action, swinging and holding until the aim has settled; while
   it runs ("aiming" in ob["arm"]) every head is held, so the step is not a decision. Such non-decision steps are
   credited to the decision that started them (decision(): GAE uses lambda = 1 across them, ppo.compute_gae).
+- Movement rules (user decisions 2026-11-29; BodyEnvConfig.crouch_walk / run_steer / strafe_speed, M3 §3.1):
+    crouch_walk: a 7th body option, crouch walk (move crouched; moves like walk/run/crawl: no sights, hip fire ok).
+    run_steer: running is forward only, steered by turning (a two-wheeled robot): move left doesn't count in run; the
+      env treats a negative move fwd as 0. strafe_speed is env-only (sideways / backwards slower).
 """
 from __future__ import annotations
 
@@ -75,10 +79,13 @@ class ActionSet:
     init_bias: dict             # head index -> initial logit bias
     n_mode: int = 0             # body-mode features the policy reads (ob["mode"])
 
-    def __init__(self, floor: float = 0.0, aim_command: bool = False):
+    def __init__(self, floor: float = 0.0, aim_command: bool = False, crouch_walk: bool = False,
+                 run_steer: bool = False):
         assert 0.0 <= floor < 1.0
         self.floor = floor
         self.aim_command = aim_command
+        self.crouch_walk = crouch_walk
+        self.run_steer = run_steer
 
     def body_extra(self, ob: dict) -> torch.Tensor | None:
         """Extra body-state features this action set needs the policy to read (None = none)."""
@@ -122,12 +129,14 @@ class ActionSet:
             lp = lp + Categorical(logits=self.dist_logits(lg, allowed[i])).log_prob(disc[:, i]) * fd[:, i]
         return lp
 
-    def entropy(self, std, logits, masks) -> tuple[torch.Tensor, torch.Tensor]:
+    def entropy(self, std, logits, masks, head_w=None) -> tuple[torch.Tensor, torch.Tensor]:
+        """(continuous, discrete) entropy of the heads that count; head_w: optional weight per discrete head."""
         fc, fd, allowed = masks
         ent_c = (Normal(torch.zeros_like(std), std).entropy() * fc).sum(-1)
         ent_d = 0
         for i, lg in enumerate(logits):
-            ent_d = ent_d + Categorical(logits=self.dist_logits(lg, allowed[i])).entropy() * fd[:, i]
+            w = 1.0 if head_w is None else head_w[i]
+            ent_d = ent_d + w * Categorical(logits=self.dist_logits(lg, allowed[i])).entropy() * fd[:, i]
         return ent_c, ent_d
 
 
@@ -161,44 +170,67 @@ class LegacyActions(ActionSet):
 
 # body_arm option indices (= BodyEnv ArmAction / BodyAction; the body choice is the BodyMode itself)
 ARM_NOTHING, ARM_AIM, ARM_TRIGGER = 0, 1, 2
-BODY_WALK, BODY_RUN, BODY_CRAWL, BODY_STAND, BODY_CROUCH, BODY_PRONE = range(6)
-MODE_WALK, MODE_RUN, MODE_CRAWL, MODE_STAND, MODE_CROUCH, MODE_PRONE = range(6)
+BODY_WALK, BODY_RUN, BODY_CRAWL, BODY_STAND, BODY_CROUCH, BODY_PRONE, BODY_CROUCH_WALK = range(7)
+MODE_WALK, MODE_RUN, MODE_CRAWL, MODE_STAND, MODE_CROUCH, MODE_PRONE, MODE_CROUCH_WALK = range(7)
+POSTURE_OF_MODE = (0, 0, 2, 0, 1, 2, 1)          # stand / crouch / prone per mode
+STATIONARY_OF_MODE = (MODE_STAND, MODE_STAND, MODE_PRONE, MODE_STAND, MODE_CROUCH, MODE_PRONE, MODE_CROUCH)
+
+
+def mode_moves(body: torch.Tensor) -> torch.Tensor:
+    """[N] body mode / choice -> [N] bool: a moving mode (walk, run, crawl, crouch walk)."""
+    return (body <= MODE_CRAWL) | (body == MODE_CROUCH_WALK)
 
 
 class BodyArmActions(ActionSet):
     name = "body_arm"
-    disc = (3, 6)               # arm, body (BodyEnv disc slots 0 and 1)
+    # disc: arm, body (BodyEnv disc slots 0 and 1); the body has 7 options with crouch_walk
     # Body, together with the policy's current-mode bonus (ActorCritic.mode_bonus, +4 at the start; user decision
     # 2026-11-28): the current mode persists, so the biases only set where an untrained agent goes next. With these
     # values a walker keeps walking ~5 s, a stander stands ~2.5 s (long enough for the weapon to settle and fire), a
     # runner runs ~1.5 s (running stows the weapon), and a posture change (crawl / crouch / prone) is rare. Without
     # the bonus (mix1_nopersist), walk and run alternated every step, so the weapon was almost never up, and holding a
     # crouch meant choosing it every step: 49% of steps in a stance change. Arm: mostly nothing (turn counts only then).
-    init_bias = {0: [2.0, 0.0, 0.0], 1: [1.0, 0.0, -3.0, 0.5, -3.0, -3.0]}
+    # Crouch walk (crouch_walk) starts as rare as the other posture changes.
+    @property
+    def n_body(self) -> int:
+        return 7 if self.crouch_walk else 6
+
+    @property
+    def disc(self) -> tuple:
+        return (3, self.n_body)
+
+    @property
+    def init_bias(self) -> dict:
+        return {0: [2.0, 0.0, 0.0], 1: [1.0, 0.0, -3.0, 0.5, -3.0, -3.0, -3.0][:self.n_body]}
+
+    def mode_onehot(self, ob):
+        """[N, n_body] the current body mode one-hot (ob["mode"] has room for every mode)."""
+        return ob["mode"][:, :self.n_body]
 
     @property
     def n_mode(self) -> int:
-        return 6 + (2 if self.aim_command else 0)
+        return self.n_body + (2 if self.aim_command else 0)
 
     def body_extra(self, ob):
-        return torch.cat([ob["mode"], ob["arm"]], -1) if self.aim_command else ob["mode"]
+        m = self.mode_onehot(ob)
+        return torch.cat([m, ob["arm"]], -1) if self.aim_command else m
 
     def _committing(self, ob):
         if not self.aim_command:
             return torch.zeros(ob["mode"].shape[0], dtype=torch.bool, device=ob["mode"].device)
         return ob["arm"][:, 0] > 0.5
 
-    @staticmethod
-    def _mode(ob):
-        m = ob["mode"]
+    def _mode(self, ob):
+        m = self.mode_onehot(ob)
         return torch.where(m.sum(-1) > 0.5, m.argmax(-1), torch.full_like(m[:, 0], MODE_STAND, dtype=torch.long))
 
     def _masks_given(self, ob, body, arm, changing, can_fire):
-        moving = body <= MODE_CRAWL
+        moving = mode_moves(body)
         one = torch.ones_like(moving)
         allowed_arm = torch.stack([one, ~moving, can_fire], -1)
         move = moving & ~changing
-        fc = torch.stack([move, move, arm == ARM_NOTHING, arm == ARM_AIM, arm == ARM_AIM], -1)
+        left = move & (body != MODE_RUN) if self.run_steer else move
+        fc = torch.stack([move, left, arm == ARM_NOTHING, arm == ARM_AIM, arm == ARM_AIM], -1)
         fd = torch.stack([one, ~changing], -1)
         return fc, fd, allowed_arm
 
@@ -230,13 +262,49 @@ class BodyArmActions(ActionSet):
 
     def stats(self, disc, ob):
         mode, body = self._mode(ob), disc[:, 1]
-        posture = torch.tensor([0, 0, 2, 0, 1, 2], device=disc.device)       # stand / crouch / prone per mode
+        posture = torch.tensor(POSTURE_OF_MODE, device=disc.device)
         return {"trigger": disc[:, 0] == ARM_TRIGGER, "run": body == MODE_RUN, "crawl": body == MODE_CRAWL,
                 "stance_change": posture[body] != posture[mode]}
 
 
-ACTION_SETS = {"legacy": LegacyActions, "body_arm": BodyArmActions}
+class CrosshairActions(BodyArmActions):
+    """body_arm for the first-person view (BodyEnvConfig.crosshair; user decisions 2026-11-28, M3 §3.1): the weapon
+    points along the body, so turn and look pitch (the aim-pitch head, a rate) count in every mode, aiming included;
+    the aim-yaw head never counts. Arm = aim (raise the sights) only in a stationary mode; trigger whenever the
+    weapon can fire (hip fire without the sights). No commitments: every step is a decision. The body stream reads
+    the mode plus the sights state (raise progress, up)."""
+    name = "crosshair"
+
+    @property
+    def n_mode(self) -> int:
+        return self.n_body + 2
+
+    def body_extra(self, ob):
+        return torch.cat([self.mode_onehot(ob), ob["arm"]], -1)
+
+    def _committing(self, ob):
+        return torch.zeros(ob["mode"].shape[0], dtype=torch.bool, device=ob["mode"].device)
+
+    simple_sights = False       # BodyEnvConfig.simple_sights (user decision 2026-11-29): no trigger while raising
+
+    def _masks_given(self, ob, body, arm, changing, can_fire):
+        moving = mode_moves(body)
+        one = torch.ones_like(moving)
+        if self.simple_sights:                                # sights rising (0 < progress, not up): no trigger
+            can_fire = can_fire & ~((ob["arm"][:, 0] > 0) & (ob["arm"][:, 1] < 0.5))
+        allowed_arm = torch.stack([one, ~moving, can_fire], -1)
+        move = moving & ~changing
+        left = move & (body != MODE_RUN) if self.run_steer else move
+        fc = torch.stack([move, left, one, torch.zeros_like(one), one], -1)
+        fd = torch.stack([one, ~changing], -1)
+        return fc, fd, allowed_arm
 
 
-def make_actions(name: str, floor: float = 0.0, aim_command: bool = False) -> ActionSet:
-    return ACTION_SETS[name](floor, aim_command)
+ACTION_SETS = {"legacy": LegacyActions, "body_arm": BodyArmActions, "crosshair": CrosshairActions}
+
+
+def make_actions(name: str, floor: float = 0.0, aim_command: bool = False, crouch_walk: bool = False,
+                 run_steer: bool = False) -> ActionSet:
+    if crouch_walk or run_steer:
+        assert name in ("body_arm", "crosshair"), "crouch walk / run steer need the body_arm or crosshair action set"
+    return ACTION_SETS[name](floor, aim_command, crouch_walk, run_steer)

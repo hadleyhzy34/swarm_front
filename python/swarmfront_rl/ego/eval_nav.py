@@ -12,8 +12,10 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
+from .belief_policy import BeliefPolicy
 from .fusion import BlindMlpPolicy, FusionPolicy
-from .obs import CropGeometry, build, critic_maps, crop_maps, static_tensor, to_torch
+from .eval_tasks import policy_kwargs
+from .obs import VERBS, CropGeometry, build, static_tensor, to_torch
 from .policy import EgoPolicy
 from .train import episode_outcome, make_env, pick_device
 
@@ -29,6 +31,8 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=10_000, help="first map seed (training starts at --seed 1)")
     ap.add_argument("--greedy", action=argparse.BooleanOptionalAction, default=True,
                     help="mean actions (default) or sampled, as in training")
+    ap.add_argument("--solid-bodies", action=argparse.BooleanOptionalAction, default=None,
+                    help="soldiers can't walk into other units (default: as the checkpoint was trained)")
     ap.add_argument("--device", default="auto")
     args = ap.parse_args()
 
@@ -39,8 +43,10 @@ def main() -> None:
     targs.dummies = int(round(getattr(targs, "dummies", 0) * args.per_side / max(1, targs.per_side)))
     targs.per_side = args.per_side
     targs.one_side, targs.p_move_to, targs.random_map = True, 1.0, True
-    targs.p_kill_at = targs.p_engage_from = 0.0                 # the MOVE_TO gate only (dummies stay as scenery)
+    targs.p_kill_at = targs.p_engage_from = targs.p_attack_area = 0.0   # the MOVE_TO gate only (dummies: scenery)
     targs.actions = getattr(targs, "actions", "legacy")          # checkpoints before 2026-11-28
+    if args.solid_bodies is not None:
+        targs.solid_bodies = args.solid_bodies
     for k in ("goal_min", "goal_max", "max_ticks"):
         if getattr(args, k) is not None:
             setattr(targs, k, getattr(args, k))
@@ -48,21 +54,15 @@ def main() -> None:
     L = env.layout
     S, R = L["slots"], 2 * L["slots"]
     wh = (L["world_w"], L["world_h"])
-    Policy = {"fusion": FusionPolicy, "ego": EgoPolicy, "blind_mlp": BlindMlpPolicy}[targs.arch]
-    pkw = {"critic": targs.critic, "actions": targs.actions, "disc_floor": getattr(targs, "disc_floor", 0.0),
-           "mode_bonus": getattr(targs, "mode_bonus", 0.0) if targs.actions == "body_arm" else 0.0,
-           "aim_command": targs.actions == "body_arm" and getattr(targs, "aim_command", False),
-           "state_std": getattr(targs, "state_std", False)}
-    if targs.arch == "fusion":
-        pkw["task_pointer"] = getattr(targs, "task_pointer", False)
-    policy = Policy(L["unit_types"], **pkw).to(device)
+    Policy = {"fusion": FusionPolicy, "ego": EgoPolicy, "blind_mlp": BlindMlpPolicy, "belief": BeliefPolicy}[targs.arch]
+    policy = Policy(L["unit_types"], **policy_kwargs(targs)).to(device)
     policy.load_state_dict(ck["policy"])
     policy.eval()
-    rows = torch.arange(R, device=device)
     tol = cfg.tasks.move_tolerance
     print(f"{args.ckpt} (iteration {ck['iter']}) | {args.per_side} agents | goals {targs.goal_min:g}-{targs.goal_max:g} m"
           f" | {targs.max_ticks / 20:g} s episodes | {'greedy' if args.greedy else 'sampled'}", flush=True)
     res = []
+    bumps = np.zeros(4)                                          # MOVE_TO agent-steps: n, into terrain, unit, blocked
     for ep in range(args.episodes):
         env.reset(args.seed + ep)
         static = static_tensor(env, device)
@@ -72,13 +72,14 @@ def main() -> None:
         while True:
             ob = build(to_torch(env.obs, device))
             h = h * (~done).float()[:, None]
-            priv = critic_maps(static, ob["pose"], ob["self"], ob["agent"], rows, wh) if targs.critic == "priv" else None
-            cont, disc, _, _, h = policy.act(ob, crop_maps(static, ob["pose"], wh, CropGeometry()), h,
-                                             greedy=args.greedy, priv=priv)
+            cont, disc, _, _, h = policy.act_live(ob, static, h, wh, CropGeometry(), greedy=args.greedy)
             info = env.step(np.ascontiguousarray(cont.clamp(-1, 1).cpu().numpy().reshape(2, S, 5)),
                             np.ascontiguousarray(policy.actions.to_env(disc, ob).cpu().numpy().reshape(2, S, 3)
                                                  .astype(np.int32)))
             done = torch.from_numpy(np.array(env.done).reshape(R).astype(bool)).to(device)
+            mt = (ob["agent"] & (ob["task_verb"] == VERBS.index("move_to"))).cpu().numpy()
+            bm = np.array(env.outcome["bumps"]).reshape(R)[mt]
+            bumps += [mt.sum(), ((bm & 1) > 0).sum(), ((bm & 2) > 0).sum(), ((bm & 4) > 0).sum()]
             if info["episode_over"]:
                 break
         out = episode_outcome(env, ep_agents, tol)
@@ -90,7 +91,9 @@ def main() -> None:
     gate = mean["move_to_within_1_5x"] >= 0.95
     print(f"mean over {len(res)} episodes: arrived {mean['move_to_success']:.3f}, within 1.5x "
           f"{mean['move_to_within_1_5x']:.3f}, median time ratio {mean['move_to_time_ratio_median']:.2f} | "
-          f"P1a gate (>= 0.95 within 1.5x): {'PASS' if gate else 'not yet'}")
+          f"P1a gate (>= 0.95 within 1.5x): {'PASS' if gate else 'not yet'} | MOVE_TO steps into terrain "
+          f"{bumps[1] / max(bumps[0], 1):.3f}, into a unit {bumps[2] / max(bumps[0], 1):.3f}, blocked "
+          f"{bumps[3] / max(bumps[0], 1):.3f} (solid bodies {getattr(targs, 'solid_bodies', False)})")
 
 
 if __name__ == "__main__":
